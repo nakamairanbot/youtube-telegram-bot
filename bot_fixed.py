@@ -909,6 +909,72 @@ def fetch_news_from_fxtwitter(account):
         return None
 
 
+def fetch_official_animecorner_feed():
+    """فید رسمی AnimeCorner را به‌عنوان مسیر جایگزین رایگان دریافت می‌کند."""
+    feed_url = "https://animecorner.me/feed/"
+    items = fetch_news_from_feed(feed_url)
+    if items is None:
+        return None
+    for item in items:
+        item["source"] = "AnimeCorner"
+    print(
+        f"[Official RSS] animecorner.me -> {len(items)} پست قابل‌استفاده؛ "
+        f"{sum(len(x.get('image_urls', [])) for x in items)} تصویر و "
+        f"{sum(bool(x.get('video_url')) for x in items)} ویدیو شناسایی شد.",
+        flush=True,
+    )
+    print(f"[Official RSS] anime: دریافت موفق از {feed_url}.", flush=True)
+    return items
+
+
+def fetch_article_og_image(article_url):
+    """تصویر شاخص مقاله را از og:image یا twitter:image استخراج می‌کند."""
+    if not article_url or not article_url.startswith("https://"):
+        return ""
+    try:
+        response = requests.get(
+            article_url,
+            headers={
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36",
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "Accept-Language": "en-US,en;q=0.9",
+            },
+            timeout=(10, 25),
+            allow_redirects=True,
+        )
+        response.raise_for_status()
+        for tag in re.findall(r"<meta\b[^>]*>", response.text, flags=re.I):
+            attrs = {
+                key.lower(): html.unescape(value).strip()
+                for key, value in re.findall(r"([\w:-]+)=[\"'](.*?)[\"']", tag)
+            }
+            key = (attrs.get("property") or attrs.get("name") or "").lower()
+            if key in ("og:image", "og:image:url", "twitter:image", "twitter:image:src"):
+                image_url = attrs.get("content", "").strip()
+                if image_url.startswith("//"):
+                    image_url = "https:" + image_url
+                if image_url.startswith("https://"):
+                    return image_url
+        print(f"[ARTICLE IMAGE] تصویر شاخص در متادیتای مقاله پیدا نشد: {article_url}", flush=True)
+    except Exception as ex:
+        print(f"[ARTICLE IMAGE] دریافت تصویر مقاله ناموفق بود: {ex}", flush=True)
+    return ""
+
+
+def enrich_selected_article_media(source, item):
+    """فقط برای خبر انتخاب‌شده AnimeCorner، در نبود عکس RSS تصویر شاخص مقاله را می‌گیرد."""
+    if source.get("key") != "anime" or item.get("image_urls"):
+        return item
+    article_url = item.get("link", "")
+    if "animecorner.me/" not in article_url.lower():
+        return item
+    image_url = fetch_article_og_image(article_url)
+    if image_url:
+        item["image_urls"] = [image_url]
+        print("[ARTICLE IMAGE] تصویر شاخص مقاله AnimeCorner با موفقیت استخراج شد.", flush=True)
+    return item
+
+
 def fetch_source_news(source, route_params=None):
     global X_ACCOUNT, X_FEED_PATH
     X_ACCOUNT = source["account"]
@@ -952,6 +1018,10 @@ def fetch_source_news(source, route_params=None):
             flush=True,
         )
         all_items = fetch_news_from_fxtwitter(X_ACCOUNT)
+
+    if all_items is None and source.get("key") == "anime":
+        print("[Official RSS] بررسی وب‌سایت رسمی برای دسته anime.", flush=True)
+        all_items = fetch_official_animecorner_feed()
 
     if all_items is None:
         print(
@@ -1541,6 +1611,8 @@ def process_source(source, provider="gemini", review_chat_id=None):
         return 0
 
     item = candidates[0]
+    # رسانه مقاله رسمی AnimeCorner را فقط برای همان خبر منتخب واکشی می‌کنیم.
+    item = enrich_selected_article_media(source, item)
     row_id = db_claim_news(source, item, review_chat)
     if row_id is None:
         print(f"[NEWS] این لینک قبلاً توسط یک موتور دیگر رزرو/پردازش شده است: {item['link']}", flush=True)
