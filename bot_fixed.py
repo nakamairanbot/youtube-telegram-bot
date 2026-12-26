@@ -1476,12 +1476,30 @@ def get_today_unseen_items(source):
     items = fetch_source_news(source) or []
     today_tehran = datetime.now(ZoneInfo(TIMEZONE)).date()
     eligible = []
+    today_count = 0
+    previously_recorded_count = 0
+    missing_date_count = 0
+    other_date_count = 0
     for item in items:
         published = parse_feed_date(item.get("published"))
-        if published and published.astimezone(ZoneInfo(TIMEZONE)).date() == today_tehran:
-            if not db_is_seen_or_pending(source["key"], item["link"]):
-                eligible.append(item)
-    return eligible, len(items), today_tehran
+        if not published:
+            missing_date_count += 1
+            continue
+        if published.astimezone(ZoneInfo(TIMEZONE)).date() != today_tehran:
+            other_date_count += 1
+            continue
+        today_count += 1
+        if db_is_seen_or_pending(source["key"], item["link"]):
+            previously_recorded_count += 1
+        else:
+            eligible.append(item)
+    stats = {
+        "today": today_count,
+        "previously_recorded": previously_recorded_count,
+        "missing_date": missing_date_count,
+        "other_date": other_date_count,
+    }
+    return eligible, len(items), today_tehran, stats
 
 
 def channels_status_text():
@@ -1500,7 +1518,16 @@ def channels_status_text():
 def process_source(source, provider="gemini", review_chat_id=None):
     """یک خبر را رزرو می‌کند، با موتور انتخابی آماده بازبینی می‌سازد و از پردازش موازی تکراری جلوگیری می‌کند."""
     print(f"[NEWS] بررسی دستی @{source['account']} با {provider}", flush=True)
-    candidates, total, today_tehran = get_today_unseen_items(source)
+    candidates, total, today_tehran, stats = get_today_unseen_items(source)
+    print(
+        f"[NEWS] آمار فیلتر {source['account']}: از {total} پست فید، "
+        f"{stats['today']} پست متعلق به امروز؛ "
+        f"{stats['previously_recorded']} مورد قبلاً در دیتابیس ثبت شده؛ "
+        f"{stats['missing_date']} مورد بدون تاریخ قابل‌خواندن؛ "
+        f"{stats['other_date']} مورد مربوط به روزهای دیگر؛ "
+        f"{len(candidates)} مورد جدید و واجد شرایط.",
+        flush=True,
+    )
     print(
         f"[NEWS] تاریخ مبنا: {today_tehran.isoformat()} ({TIMEZONE})؛ "
         f"{len(candidates)} پست جدیدِ بدون سابقه (از {total} پست فید). سقف این اجرا: 1.",
