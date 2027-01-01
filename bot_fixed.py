@@ -1,2556 +1,279 @@
+#!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""ربات اخبار ناکاما ایران؛ دریافت خبر، ترجمه با Gemini یا SambaNova و بازبینی/انتشار."""
+"""
+ربات تلگرام - نسخه پایدار با لاگ کامل
+"""
 
-import html
-import hashlib
-import json
-import os
-import random
-import re
-import threading
+import sys
 import time
-import xml.etree.ElementTree as ET
-from datetime import datetime, timedelta, timezone
-from email.utils import parsedate_to_datetime
-from http.server import BaseHTTPRequestHandler, HTTPServer
-from zoneinfo import ZoneInfo
-
+import os
+import threading
+import traceback
+import feedparser
+import telebot
 import requests
+from datetime import datetime
+from dateutil import parser as date_parser
+from flask import Flask
 
-try:
-    import psycopg
-except ImportError:
-    psycopg = None
+# جلوگیری از بافر شدن لاگ
+sys.stdout.reconfigure(line_buffering=True)
+sys.stderr.reconfigure(line_buffering=True)
 
+print("=" * 60, flush=True)
+print("شروع بارگذاری ربات...", flush=True)
 
-# =====================================================================
-# تنظیمات
-# =====================================================================
+# ==================== تنظیمات ====================
+BOT_TOKEN = "8849761551:AAFeQb24l5btt5ruzfMVzG4eupYGccN5l9c"
+TELEGRAM_CHANNEL = "@FilmVidReaction"
 
-# اطلاعات حساس فقط در Environment Variables هاست قرار بگیرند.
-TOKEN = os.environ.get("BOT_TOKEN", "").strip()
-GEMINI_KEY = os.environ.get("GEMINI_KEY", "").strip()
-SAMBANOVA_API_KEY = os.environ.get("SAMBANOVA_API_KEY", "").strip()
-SAMBANOVA_MODEL = os.environ.get("SAMBANOVA_MODEL", "gemma-4-31B-it").strip()
-SAMBANOVA_URL = "https://api.sambanova.ai/v1/chat/completions"
-CLOUDFLARE_API_TOKEN = os.environ.get("CLOUDFLARE_API_TOKEN", "").strip()
-CLOUDFLARE_ACCOUNT_ID = os.environ.get("CLOUDFLARE_ACCOUNT_ID", "").strip()
-# دریافت خبر فقط از مسیرهای رایگان عمومی؛ هیچ API پولی فراخوانی نمی‌شود.
-CLOUDFLARE_MODEL = os.environ.get("CLOUDFLARE_MODEL", "@cf/google/gemma-4-26b-a4b-it").strip()
-CLOUDFLARE_FALLBACK_MODEL = "@cf/google/gemma-4-26b-a4b-it"
-CLOUDFLARE_URL = (
-    f"https://api.cloudflare.com/client/v4/accounts/{CLOUDFLARE_ACCOUNT_ID}/ai/v1/chat/completions"
-    if CLOUDFLARE_ACCOUNT_ID else ""
-)
+YOUTUBE_CHANNELS = {
+    "FilmVidReaction": "UC5n9MslnBrfE47nk3HZvz4Q",
+    "RAMRCTV": "UC6I2PhiFlgeg9YkctOo8-SQ",
+    "AnimeVidReaction": "UC34UC6T2pd7BX7J7UfW2jyA",
+    "ALIRAMDISH": "UCtepKE5h2LbYQLngBdCEZeQ",
+}
 
-CHANNEL = "@nakama_iran"
-CHANNEL_NAME = "Nakama_Iran"
-CHANNEL_LINK = "https://t.me/nakama_iran"
-TIMEZONE = "Asia/Tehran"
+CHECK_INTERVAL = 300
 
-# تنظیمات هوش مصنوعی و دریافت خبر
-GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.8-flash").strip()
+JSONBIN_ID = "6ab4fa99ac6210605af05e47"
+JSONBIN_KEY = "$2a$10$hwRQ7ooZi5kcfK7iY.cE4.qlT8.jN1mihqGXoeP.I8e0mQyrr4svy"
+JSONBIN_URL = f"https://api.jsonbin.io/v3/b/{JSONBIN_ID}"
+MAX_SEEN_IDS = 300
+# =================================================
 
-# فعلاً فقط همین حساب X منبع خبر است.
-# RSSHub پست‌های عمومی X را به RSS تبدیل می‌کند؛ سایت‌های خبری غیرفعال‌اند.
-X_ACCOUNT = "pewpiece"  # منبع فعلی اخبار: @pewpiece
-# چند نمونه عمومی RSSHub؛ اگر یکی در دسترس نبود، بعدی امتحان می‌شود.
-# این‌ها فقط آینه‌های یک منبع‌اند؛ تنها حساب خبری همان X_ACCOUNT است.
-RSSHUB_INSTANCES = [
-    "https://rsshub.rss.tips",
-    "https://rsshub.app",
-    "https://rsshub.rssforever.com",
-    "https://hub.slarker.me",
-]
-X_FEED_PATH = f"/twitter/user/{X_ACCOUNT}/exclude_replies"
-
-API = f"https://api.telegram.org/bot{TOKEN}"
-GEMINI_URL = (
-    "https://generativelanguage.googleapis.com/v1beta/models/"
-    f"{GEMINI_MODEL}:generateContent"
-)
+print("در حال ساخت ربات تلگرام...", flush=True)
+bot = telebot.TeleBot(BOT_TOKEN, threaded=False)
+app = Flask(__name__)
+bot_thread_alive = True
+last_check_time = "هنوز چک نشده"
 
 
-# =====================================================================
-# ابزارهای عمومی
-# =====================================================================
-
-def e(text):
-    """Escape متن برای ارسال امن در حالت HTML تلگرام."""
-    return html.escape(str(text))
+@app.route("/")
+def health_check():
+    status = f"Bot is running ✅ | آخرین چک: {last_check_time}" if bot_thread_alive else "Bot thread is DOWN ❌"
+    return status, 200
 
 
-def tg(method, **payload):
-    """ارسال درخواست به Telegram Bot API."""
+@app.route("/health")
+def health():
+    return "OK", 200
+
+
+def run_flask():
+    port = int(os.environ.get("PORT", 10000))
+    print(f"Flask در حال اجرا روی پورت {port}...", flush=True)
+    app.run(host="0.0.0.0", port=port, use_reloader=False)
+
+
+def load_seen():
+    print("در حال خواندن لیست از jsonbin...", flush=True)
     try:
-        response = requests.post(
-            f"{API}/{method}",
-            json=payload,
-            timeout=30,
-        )
-        try:
-            data = response.json()
-        except ValueError:
-            print(
-                f"[خطای تلگرام] پاسخ نامعتبر برای {method}: "
-                f"HTTP {response.status_code}",
-                flush=True,
-            )
-            return None
-
-        if not data.get("ok"):
-            print(
-                f"[خطای تلگرام] {method}: "
-                f"{data.get('description', 'خطای نامشخص')}",
-                flush=True,
-            )
-        return data
-    except Exception as ex:
-        print(f"[خطای اینترنت تلگرام] {method}: {ex}", flush=True)
-        return None
-
-
-def send_text(text):
-    return tg(
-        "sendMessage",
-        chat_id=CHANNEL,
-        text=text,
-        parse_mode="HTML",
-        link_preview_options={"is_disabled": True},
-    )
-
-
-def send_photo(url, caption=""):
-    """فرستادن عکس؛ کپشن تلگرام حداکثر ۱۰۲۴ نویسه است."""
-    return tg(
-        "sendPhoto",
-        chat_id=CHANNEL,
-        photo=url,
-        caption=caption[:1024],
-        parse_mode="HTML",
-    )
-
-
-def send_news_with_images(caption, image_urls, fallback_text, followup_text, video_url=""):
-    """ویدیو یا عکس را با URL مستقیم به تلگرام می‌فرستد؛ Render فایل رسانه را دانلود نمی‌کند."""
-    image_urls = list(dict.fromkeys(image_urls or []))[:10]
-
-    if not video_url and not image_urls:
-        return send_text(fallback_text)
-
-    full_caption = f"{caption}\n\n{followup_text}".strip()
-    caption_to_send = full_caption if len(full_caption) <= 1024 else caption[:1024]
-    send_followup = len(full_caption) > 1024
-
-    if video_url:
-        result = tg(
-            "sendVideo",
-            chat_id=CHANNEL,
-            video=video_url,
-            caption=caption_to_send,
-            parse_mode="HTML",
-            supports_streaming=True,
-        )
-    elif len(image_urls) == 1:
-        result = send_photo(image_urls[0], caption_to_send)
-    else:
-        media = []
-        for index, image_url in enumerate(image_urls):
-            item = {"type": "photo", "media": image_url}
-            if index == 0:
-                item["caption"] = caption_to_send
-                item["parse_mode"] = "HTML"
-            media.append(item)
-        result = tg("sendMediaGroup", chat_id=CHANNEL, media=media)
-
-    if result and result.get("ok"):
-        if send_followup:
-            followup_result = send_text(followup_text)
-            if not followup_result or not followup_result.get("ok"):
-                print("[هشدار] رسانه ارسال شد اما پیام منبع/پاورقی ارسال نشد.", flush=True)
-        return result
-
-    print("[هشدار] ارسال رسانه ناموفق بود؛ متن کامل به‌صورت متنی ارسال می‌شود.", flush=True)
-    return send_text(fallback_text)
-
-
-def send_forwarded_telegram_media(media_items, caption, fallback_text, followup_text):
-    """Publish forwarded Telegram media by file_id, preserving photos, videos and GIFs."""
-    media_items = media_items or []
-    if not media_items:
-        return send_text(fallback_text)
-
-    full_caption = f"{caption}\n\n{followup_text}".strip()
-    caption_to_send = full_caption if len(full_caption) <= 1024 else caption[:1024]
-    send_followup = len(full_caption) > 1024
-    first_caption_used = False
-    last_result = None
-
-    # Telegram animations (GIFs) cannot be members of sendMediaGroup.
-    # Photo/video albums can be grouped, in batches of up to 10.
-    groupable = [m for m in media_items if m.get("type") in ("photo", "video")]
-    animations = [m for m in media_items if m.get("type") == "animation"]
-    if len(groupable) + len(animations) != len(media_items):
-        return send_text(fallback_text)
-
-    for start in range(0, len(groupable), 10):
-        batch = groupable[start:start + 10]
-        if len(batch) == 1:
-            item = batch[0]
-            method = "sendPhoto" if item["type"] == "photo" else "sendVideo"
-            payload = {"chat_id": CHANNEL, "caption": caption_to_send if not first_caption_used else "",
-                       "parse_mode": "HTML"}
-            payload["photo" if item["type"] == "photo" else "video"] = item["file_id"]
-            if item["type"] == "video":
-                payload["supports_streaming"] = True
-            last_result = tg(method, **payload)
+        headers = {"X-Master-Key": JSONBIN_KEY}
+        r = requests.get(f"{JSONBIN_URL}/latest", headers=headers, timeout=20)
+        print(f"پاسخ jsonbin: {r.status_code}", flush=True)
+        if r.status_code == 200:
+            data = r.json()
+            record = data.get("record", {})
+            if isinstance(record, list):
+                seen = set(record)
+            elif isinstance(record, dict):
+                seen = set(record.get("seen", record.get("seen_videos", [])))
+            else:
+                seen = set()
+            print(f"✅ لیست seen لود شد ({len(seen)} مورد)", flush=True)
+            return seen
         else:
-            album = []
-            for item in batch:
-                entry = {"type": item["type"], "media": item["file_id"]}
-                if not first_caption_used and not album:
-                    entry["caption"] = caption_to_send
-                    entry["parse_mode"] = "HTML"
-                album.append(entry)
-            last_result = tg("sendMediaGroup", chat_id=CHANNEL, media=album)
-        if not last_result or not last_result.get("ok"):
-            return last_result
-        first_caption_used = True
-
-    for item in animations:
-        payload = {"chat_id": CHANNEL, "animation": item["file_id"],
-                   "caption": caption_to_send if not first_caption_used else "",
-                   "parse_mode": "HTML"}
-        last_result = tg("sendAnimation", **payload)
-        if not last_result or not last_result.get("ok"):
-            return last_result
-        first_caption_used = True
-
-    if send_followup:
-        followup_result = send_text(followup_text)
-        if not followup_result or not followup_result.get("ok"):
-            print("[هشدار] رسانه ارسال شد اما پاورقی ارسال نشد.", flush=True)
-    return last_result or send_text(fallback_text)
+            print(f"⚠️ خطا در خواندن jsonbin: {r.status_code} - {r.text[:150]}", flush=True)
+    except Exception as e:
+        print(f"⚠️ خطا در اتصال به jsonbin: {e}", flush=True)
+    return set()
 
 
-def footer(tag):
-    """پاورقی یکدست: فقط لینک کانال و هشتگ‌های مرتبط، بدون شعار تبلیغاتی."""
-    clean_tags = " ".join((tag or "").split())
-    return (
-        "\n\n━━━━━━━━━━━━━━━━━━\n"
-        f'📢 <a href="{CHANNEL_LINK}">@{e(CHANNEL_NAME)}</a>\n'
-        f"{e(clean_tags)}"
-    )
-
-
-def clean_html(value):
-    """حذف تگ‌های HTML و تبدیل entityها به متن عادی."""
-    value = re.sub(r"<[^>]+>", " ", value or "")
-    value = html.unescape(value)
-    return re.sub(r"\s+", " ", value).strip()
-
-
-def parse_feed_date(value):
-    """تبدیل تاریخ RSS/Atom به datetime دارای timezone."""
-    if not value:
-        return None
-
+def save_seen(seen):
     try:
-        parsed = parsedate_to_datetime(value)
-        if parsed.tzinfo is None:
-            return None
-        return parsed.astimezone(timezone.utc)
+        seen_list = list(seen)[-MAX_SEEN_IDS:]
+        payload = {"seen": seen_list}
+        headers = {
+            "X-Master-Key": JSONBIN_KEY,
+            "Content-Type": "application/json"
+        }
+        r = requests.put(JSONBIN_URL, json=payload, headers=headers, timeout=20)
+        if r.status_code in (200, 201):
+            print(f"💾 لیست seen ذخیره شد ({len(seen_list)} مورد)", flush=True)
+        else:
+            print(f"⚠️ خطا در ذخیره jsonbin: {r.status_code}", flush=True)
+    except Exception as e:
+        print(f"⚠️ خطا در ذخیره jsonbin: {e}", flush=True)
+
+
+def get_rss_url(channel_id):
+    return f"https://www.youtube.com/feeds/videos.xml?channel_id={channel_id}"
+
+
+def parse_published(entry):
+    try:
+        published = entry.get("published") or entry.get("updated")
+        if published:
+            return date_parser.parse(published)
     except Exception:
         pass
-
-    try:
-        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
-        if parsed.tzinfo is None:
-            return None
-        return parsed.astimezone(timezone.utc)
-    except Exception:
-        return None
-
-
-def get_xml_text(element, names):
-    """اولین تگ موجود از فهرست نام‌ها را برمی‌گرداند."""
-    for name in names:
-        found = element.find(name)
-        if found is not None:
-            if name.endswith("}encoded"):
-                return "".join(found.itertext()).strip()
-            return "".join(found.itertext()).strip()
-    return ""
-
-
-def extract_tweet_images(item, description):
-    """آدرس عکس‌های خود پست را استخراج می‌کند؛ فایل عکس روی Render دانلود نمی‌شود."""
-    candidates = []
-
-    # تگ‌های استاندارد رسانه در RSS
-    for element in item.iter():
-        tag = element.tag.lower() if isinstance(element.tag, str) else ""
-        if tag.endswith("}content") or tag.endswith("}enclosure") or tag.endswith("}thumbnail"):
-            media_url = element.attrib.get("url") or element.attrib.get("href")
-            if media_url:
-                candidates.append(media_url)
-
-    # RSSHub معمولاً عکس‌های توییت را داخل HTML توضیحات قرار می‌دهد.
-    for match in re.findall(r'''<img\b[^>]*?src=["']([^"']+)["']''', description or "", flags=re.IGNORECASE):
-        candidates.append(html.unescape(match))
-
-    # رسانه‌های پست؛ آواتارها و آیکون‌های رایج حذف می‌شوند.
-    result = []
-    seen = set()
-    for url in candidates:
-        url = html.unescape(url).strip()
-        if not url.startswith("https://"):
-            continue
-        low = url.lower()
-        if any(token in low for token in ("profile", "avatar", "emoji", "favicon", "logo")):
-            continue
-        if not ("pbs.twimg.com/media/" in low or "instagram" in low or "cdninstagram" in low
-                or re.search(r"\.(?:jpg|jpeg|png|webp)(?:\?|$)", low)):
-            continue
-        # برای عکس‌های X نسخه بزرگ‌تر را درخواست می‌کنیم.
-        url = re.sub(r"([?&])name=(?:small|medium|thumb)", r"\1name=large", url)
-        if url not in seen:
-            seen.add(url)
-            result.append(url)
-    return result[:10]
-
-
-def extract_tweet_video(item, description):
-    """استخراج لینک مستقیم MP4 از RSS/Atom و HTML توییت‌های X."""
-    raw = html.unescape(description or "").replace(r"\/", "/")
-    candidates = []
-
-    # لینک‌های ویدیو در RSSHub ممکن است داخل source، video، لینک HTML یا JSON جاسازی شده باشند.
-    patterns = [
-        r"https?://video\.twimg\.com/[^\s\"'<>\]]+",
-        r"(?:src|href|content|url)=[\"']([^\"']+)[\"']",
-        r"[\"'](?:video_url|videoUrl|playback_url|playbackUrl)[\"']\s*:\s*[\"']([^\"']+)[\"']",
-    ]
-    for pattern in patterns:
-        candidates.extend(re.findall(pattern, raw, flags=re.IGNORECASE))
-
-    # در Atom/RSS ممکن است لینک ویدیو در media:content یا enclosure باشد.
-    for element in item.iter():
-        if not isinstance(element.tag, str):
-            continue
-        tag = element.tag.lower()
-        media_url = element.attrib.get("url") or element.attrib.get("href") or ""
-        media_type = (element.attrib.get("type") or "").lower()
-        medium = (element.attrib.get("medium") or "").lower()
-        if media_url and (
-            "video" in media_type or medium == "video"
-            or "video.twimg.com/" in media_url.lower()
-            or re.search(r"\.mp4(?:$|[?#])", media_url, re.IGNORECASE)
-        ):
-            candidates.append(media_url)
-        if tag.endswith("}content") and element.text:
-            candidates.append(element.text.strip())
-
-    seen = set()
-    for url in candidates:
-        url = html.unescape(str(url)).replace(r"\/", "/").strip().strip("\"'()[]{}.,;")
-        if url.startswith("//"):
-            url = "https:" + url
-        if not url.startswith("https://"):
-            continue
-        low = url.lower()
-        # Telegram sendVideo به فایل ویدیویی مستقیم نیاز دارد؛ playlistهای HLS را ارسال نمی‌کنیم.
-        if ".m3u8" in low or "playlist" in low:
-            continue
-        is_mp4 = bool(re.search(r"\.mp4(?:$|[?#&])", low) or "format=mp4" in low)
-        is_x_video = "video.twimg.com/" in low
-        if (is_mp4 or is_x_video) and url not in seen:
-            seen.add(url)
-            return url
-    return ""
-
-def fetch_news_from_feed(feed_url):
-    """دریافت پست‌های حساب X از یک نمونه RSSHub؛ بدون دانلود فایل عکس روی Render."""
-    try:
-        response = requests.get(
-            feed_url,
-            headers={
-                "User-Agent": "Mozilla/5.0 (compatible; NakamaIranNewsBot/1.0)",
-                "Accept": "application/rss+xml, application/atom+xml, application/xml, text/xml, */*",
-            },
-            timeout=(15, 60),
-            allow_redirects=True,
-        )
-        response.raise_for_status()
-
-        # بعضی نمونه‌ها مسیر ناموجود را به صفحه 404 گوگل هدایت می‌کنند.
-        if "google.com/404" in response.url or "google.com" in response.url:
-            raise Exception(f"به صفحه خطای گوگل هدایت شد: {response.url}")
-
-        body_start = response.text[:500].lower()
-        if "<html" in body_start or "<!doctype html" in body_start:
-            raise Exception("به‌جای RSS، صفحه HTML دریافت شد.")
-
-        root = ET.fromstring(response.content)
-        items = root.findall(".//item")
-        atom = False
-        if not items:
-            items = root.findall(".//{http://www.w3.org/2005/Atom}entry")
-            atom = True
-        if not items:
-            raise Exception("پاسخ دریافت شد اما هیچ آیتم RSS/Atom نداشت.")
-
-        now = datetime.now(timezone.utc)
-        results = []
-
-        # فید معمولاً از جدیدترین به قدیمی‌ترین مرتب است؛ با این حال
-        # پایین‌تر همه موارد تاریخ‌دار را مرتب می‌کنیم تا آخرین پست جا نماند.
-        for item in items[:100]:
-            if atom:
-                title = get_xml_text(item, ["{http://www.w3.org/2005/Atom}title"])
-                description = get_xml_text(item, [
-                    "{http://www.w3.org/2005/Atom}content",
-                    "{http://www.w3.org/2005/Atom}summary",
-                ])
-                date_text = get_xml_text(item, [
-                    "{http://www.w3.org/2005/Atom}published",
-                    "{http://www.w3.org/2005/Atom}updated",
-                ])
-                link = ""
-                for link_element in item.findall("{http://www.w3.org/2005/Atom}link"):
-                    if link_element.attrib.get("href"):
-                        link = link_element.attrib["href"]
-                        if link_element.attrib.get("rel", "alternate") == "alternate":
-                            break
-            else:
-                title = get_xml_text(item, ["title"])
-                description = get_xml_text(item, [
-                    "description",
-                    "{http://purl.org/rss/1.0/modules/content/}encoded",
-                ])
-                date_text = get_xml_text(item, ["pubDate", "{http://purl.org/dc/elements/1.1/}date"])
-                link = get_xml_text(item, ["link"])
-
-            published = parse_feed_date(date_text)
-            if not title or not link or not published:
-                continue
-            # محدودیت ۷۲ ساعته حذف شده؛ آخرین پست حتی اگر قدیمی‌تر باشد قابل دریافت است.
-            if published > now + timedelta(minutes=10):
-                continue
-
-            title_clean = clean_html(title)
-            description_clean = clean_html(description)
-            if len(description_clean) < len(title_clean):
-                description_clean = title_clean
-            if len(description_clean.strip()) < 25:
-                continue
-
-            results.append({
-                "title": title_clean[:500],
-                "description": description_clean[:3000],
-                "link": link.strip(),
-                "published": published.isoformat(),
-                "source": "X @" + X_ACCOUNT,
-                "image_urls": extract_tweet_images(item, description),
-                "video_url": extract_tweet_video(item, description),
-            })
-
-        results.sort(key=lambda item: item["published"], reverse=True)
-        print(
-            f"[X/RSS] {feed_url.split('/')[2]} -> {len(results)} پست قابل‌استفاده؛ "
-            f"{sum(len(x.get('image_urls', [])) for x in results)} تصویر و "
-            f"{sum(bool(x.get('video_url')) for x in results)} ویدیو شناسایی شد.",
-            flush=True,
-        )
-        return results
-
-    except Exception as ex:
-        print(f"[خطای RSS] {feed_url}: {ex}", flush=True)
-        return None
-
-
-def _extract_gemini_text(response):
-    """متن پاسخ Gemini را با کنترل خطا استخراج می‌کند."""
-    try:
-        data = response.json()
-    except ValueError:
-        raise Exception(f"پاسخ Gemini قابل‌خواندن نیست (HTTP {response.status_code}).")
-
-    if not response.ok:
-        message = data.get("error", {}).get("message", str(data))
-        raise Exception(f"خطای Gemini (HTTP {response.status_code}): {message[:500]}")
-
-    try:
-        candidate = data["candidates"][0]
-
-        print(
-            f"[Gemini Finish Reason] {candidate.get('finishReason', 'UNKNOWN')}",
-            flush=True,
-        )
-
-        parts = candidate.get("content", {}).get("parts", [])
-        text_parts = [
-            part["text"]
-            for part in parts
-            if isinstance(part, dict) and "text" in part
-        ]
-
-        return "".join(text_parts).strip()
-    except (KeyError, IndexError, TypeError):
-        raise Exception("Gemini متن قابل‌استفاده‌ای برنگرداند.")
-
-
-def _parse_news_json(raw):
-    """JSON خروجی مدل را استخراج و اعتبارسنجی اولیه می‌کند."""
-    cleaned = raw.strip()
-    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.IGNORECASE)
-    try:
-        obj = json.loads(cleaned)
-    except json.JSONDecodeError:
-        return None
-
-    if not isinstance(obj, dict):
-        return None
-    title = re.sub(r"\s+", " ", str(obj.get("title", ""))).strip()
-    body = re.sub(r"\s+", " ", str(obj.get("summary", ""))).strip()
-    if not title or not body:
-        return None
-
-    # متن توییت ممکن است کوتاه باشد؛ ترجمه را به‌خاطر کوتاهی رد نمی‌کنیم.
-    if not title or len(title) > 160:
-        return None
-    if len(body) < 8 or len(body) > 1800:
-        return None
-    return {"title": title, "summary": body}
-
-
-
-
-# =====================================================================
-# سامانه خبر چندمنبعی + Gemini + بازبینی و انتشار
-# =====================================================================
-
-REVIEW_CHAT_ID = os.environ.get("REVIEW_CHAT_ID", "").strip()
-DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
-# شناسه عددی ادمین‌های مجاز برای اجرای دستور در گفت‌وگوی خصوصی با ربات
-ADMIN_USER_IDS = {x.strip() for x in os.environ.get("ADMIN_USER_IDS", "").split(",") if x.strip()}
-TELEGRAM_POLL_SECONDS = 2
-MAX_ITEMS_PER_SOURCE = 1
-GEMINI_MAX_ATTEMPTS = 2
-GEMINI_MIN_REQUEST_INTERVAL = 15  # سقف ۵ درخواست در دقیقه؛ حاشیه امن
-GEMINI_429_COOLDOWN_SECONDS = 300  # فقط در خطای نامشخص؛ RPM/RPD جداگانه تشخیص داده می‌شوند
-SAMBANOVA_MIN_REQUEST_INTERVAL = 3
-SAMBANOVA_LAST_REQUEST_AT = 0.0
-SAMBANOVA_REQUEST_LOCK = threading.Lock()
-CLOUDFLARE_MIN_REQUEST_INTERVAL = 3
-CLOUDFLARE_LAST_REQUEST_AT = 0.0
-CLOUDFLARE_REQUEST_LOCK = threading.Lock()
-GEMINI_REQUEST_LOCK = threading.Lock()
-GEMINI_LAST_REQUEST_AT = 0.0
-
-NEWS_SOURCES = [
-    {
-        "key": "hollywood",
-        "name": "فیلم و سریال",
-        "account": "DiscussingFilm",
-        "hashtags": "#ناکاما_ایران #اخبار_فیلم #اخبار_سریال #هالیوود",
-        "heading": "🎬 اخبار فیلم و سریال",
-    },
-    {
-        "key": "onepiece",
-        "name": "وان‌پیس",
-        "account": "TheWillOfMarco",
-        "hashtags": "#ناکاما_ایران #اخبار_وان_پیس #وان_پیس #انیمه",
-        "heading": "🏴‍☠️ اخبار روز وان‌پیس",
-    },
-    {
-        "key": "anime",
-        "name": "انیمه",
-        "account": "animecorner_ac",
-        "hashtags": "#ناکاما_ایران #اخبار_انیمه #انیمه",
-        "heading": "🎌 اخبار انیمه",
-    },
-]
-
-
-def db_connect():
-    if not DATABASE_URL:
-        raise RuntimeError(
-            "DATABASE_URL تنظیم نشده است. برای ماندگاری حافظه روی Render Free "
-            "باید یک PostgreSQL رایگان (مثلاً Neon یا Supabase) بسازی و آدرس اتصال را در Render قرار بدهی."
-        )
-    if psycopg is None:
-        raise RuntimeError("کتابخانه psycopg نصب نیست؛ psycopg[binary] را به requirements.txt اضافه کن.")
-    return psycopg.connect(DATABASE_URL, connect_timeout=15)
-
-
-def db_init():
-    with db_connect() as conn:
-        with conn.cursor() as cur:
-            cur.execute("""
-                CREATE TABLE IF NOT EXISTS news_seen (
-                    source_key TEXT NOT NULL,
-                    post_url TEXT NOT NULL,
-                    published_at TIMESTAMPTZ,
-                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                    PRIMARY KEY (source_key, post_url)
-                )
-            """)
-            cur.execute("""
-                CREATE TABLE IF NOT EXISTS news_pending (
-                    id BIGSERIAL PRIMARY KEY,
-                    source_key TEXT NOT NULL,
-                    post_url TEXT NOT NULL,
-                    title TEXT NOT NULL,
-                    body TEXT NOT NULL,
-                    image_urls JSONB NOT NULL DEFAULT '[]'::jsonb,
-                    video_url TEXT NOT NULL DEFAULT '',
-                    review_chat_id TEXT NOT NULL,
-                    review_message_id BIGINT,
-                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                    publish_at TIMESTAMPTZ NOT NULL,
-                    status TEXT NOT NULL DEFAULT 'pending',
-                    UNIQUE(source_key, post_url)
-                )
-            """)
-            cur.execute("""
-                CREATE TABLE IF NOT EXISTS bot_state (
-                    key TEXT PRIMARY KEY,
-                    value TEXT NOT NULL
-                )
-            """)
-        conn.commit()
-    print("[DB] جداول PostgreSQL آماده‌اند.", flush=True)
-
-
-def db_is_seen(source_key, post_url):
-    with db_connect() as conn:
-        with conn.cursor() as cur:
-            cur.execute("SELECT 1 FROM news_seen WHERE source_key=%s AND post_url=%s", (source_key, post_url))
-            return cur.fetchone() is not None
-
-
-def db_is_seen_or_pending(source_key, post_url):
-    """خبر منتشرشده یا در انتظار تأیید را دوباره وارد صف نکن."""
-    with db_connect() as conn:
-        with conn.cursor() as cur:
-            cur.execute("""
-                SELECT 1 FROM news_seen WHERE post_url=%s
-                UNION ALL
-                SELECT 1 FROM news_pending WHERE post_url=%s AND status IN ('processing','pending','publishing','published','rejected','review_error')
-                LIMIT 1
-            """, (post_url, post_url))
-            return cur.fetchone() is not None
-
-
-def db_get_pending_by_id(row_id):
-    with db_connect() as conn:
-        with conn.cursor() as cur:
-            cur.execute("""
-                SELECT id, source_key, post_url, title, body, image_urls, video_url, status
-                FROM news_pending WHERE id=%s
-            """, (row_id,))
-            return cur.fetchone()
-
-
-def db_get_pending_full(row_id):
-    with db_connect() as conn:
-        with conn.cursor() as cur:
-            cur.execute("""
-                SELECT id, source_key, post_url, title, body, image_urls, video_url,
-                       status, review_chat_id, review_message_id
-                FROM news_pending WHERE id=%s
-            """, (row_id,))
-            return cur.fetchone()
-
-
-def db_get_today_pending():
-    with db_connect() as conn:
-        with conn.cursor() as cur:
-            cur.execute("""
-                SELECT id, source_key, title, post_url, created_at
-                FROM news_pending
-                WHERE status='pending'
-                  AND (created_at AT TIME ZONE 'Asia/Tehran')::date =
-                      (NOW() AT TIME ZONE 'Asia/Tehran')::date
-                ORDER BY created_at ASC, id ASC
-            """)
-            return cur.fetchall()
-
-
-def db_update_pending_body(row_id, corrected_text):
-    with db_connect() as conn:
-        with conn.cursor() as cur:
-            cur.execute("""
-                UPDATE news_pending SET body=%s
-                WHERE id=%s AND status='pending'
-                RETURNING id
-            """, (corrected_text.strip(), row_id))
-            row = cur.fetchone()
-        conn.commit()
-    return bool(row)
-
-
-def db_find_pending_by_review_message(chat_id, message_id):
-    with db_connect() as conn:
-        with conn.cursor() as cur:
-            cur.execute("""
-                SELECT id FROM news_pending
-                WHERE review_chat_id=%s AND review_message_id=%s AND status='pending'
-                ORDER BY id DESC LIMIT 1
-            """, (str(chat_id), int(message_id)))
-            row = cur.fetchone()
-            return row[0] if row else None
-
-
-def db_set_pending_status(row_id, status):
-    with db_connect() as conn:
-        with conn.cursor() as cur:
-            cur.execute("UPDATE news_pending SET status=%s WHERE id=%s", (status, row_id))
-        conn.commit()
-
-
-def db_add_seen(source_key, item):
-    with db_connect() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                "INSERT INTO news_seen(source_key, post_url, published_at) VALUES(%s,%s,%s) ON CONFLICT DO NOTHING",
-                (source_key, item["link"], parse_feed_date(item.get("published"))),
-            )
-        conn.commit()
-
-
-def db_save_pending(source, item, title, body, review_chat_id, review_message_id):
-    publish_at = datetime.now(timezone.utc)
-    with db_connect() as conn:
-        with conn.cursor() as cur:
-            cur.execute("""
-                INSERT INTO news_pending
-                (source_key, post_url, title, body, image_urls, video_url,
-                 review_chat_id, review_message_id, publish_at)
-                VALUES (%s,%s,%s,%s,%s::jsonb,%s,%s,%s,%s)
-                ON CONFLICT(source_key, post_url) DO NOTHING
-                RETURNING id
-            """, (
-                source["key"], item["link"], title, body,
-                json.dumps(item.get("image_urls", [])), item.get("video_url", ""),
-                str(review_chat_id), review_message_id, publish_at,
-            ))
-            row = cur.fetchone()
-        conn.commit()
-    return row[0] if row else None
-
-
-def db_claim_news(source, item, review_chat_id):
-    """خبر را پیش از فراخوانی AI به‌صورت اتمیک رزرو می‌کند تا موتور دیگری همان لینک را برندارد."""
-    post_url = item["link"].strip()
-    with db_connect() as conn:
-        with conn.cursor() as cur:
-            # قفل سراسری بر اساس URL؛ مستقل از دسته و موتور هوش مصنوعی.
-            cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (post_url,))
-            cur.execute("""
-                SELECT 1 FROM news_seen WHERE post_url=%s
-                UNION ALL
-                SELECT 1 FROM news_pending
-                WHERE post_url=%s AND status IN ('processing','pending','publishing','published','rejected','review_error')
-                LIMIT 1
-            """, (post_url, post_url))
-            if cur.fetchone():
-                return None
-            cur.execute("""
-                INSERT INTO news_pending
-                (source_key, post_url, title, body, image_urls, video_url,
-                 review_chat_id, review_message_id, publish_at, status)
-                VALUES (%s,%s,%s,%s,%s::jsonb,%s,%s,0,%s,'processing')
-                ON CONFLICT(source_key, post_url) DO UPDATE
-                SET title=EXCLUDED.title, body=EXCLUDED.body,
-                    image_urls=EXCLUDED.image_urls, video_url=EXCLUDED.video_url,
-                    review_chat_id=EXCLUDED.review_chat_id, review_message_id=0,
-                    publish_at=EXCLUDED.publish_at, status='processing'
-                WHERE news_pending.status='failed'
-                RETURNING id
-            """, (source["key"], post_url, "در حال پردازش", "در حال تولید متن خبر...",
-                  json.dumps(item.get("image_urls", [])), item.get("video_url", ""),
-                  str(review_chat_id), datetime.now(timezone.utc)))
-            row = cur.fetchone()
-        conn.commit()
-    return row[0] if row else None
-
-
-def db_complete_claim(row_id, title, body):
-    with db_connect() as conn:
-        with conn.cursor() as cur:
-            cur.execute("""UPDATE news_pending SET title=%s, body=%s, status='pending'
-                           WHERE id=%s AND status='processing' RETURNING id""", (title, body, row_id))
-            row = cur.fetchone()
-        conn.commit()
-    return bool(row)
-
-
-def db_get_state(key, default="0"):
-    with db_connect() as conn:
-        with conn.cursor() as cur:
-            cur.execute("SELECT value FROM bot_state WHERE key=%s", (key,))
-            row = cur.fetchone()
-            return row[0] if row else default
-
-
-def db_set_state(key, value):
-    with db_connect() as conn:
-        with conn.cursor() as cur:
-            cur.execute("""
-                INSERT INTO bot_state(key,value) VALUES(%s,%s)
-                ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value
-            """, (key, str(value)))
-        conn.commit()
-
-
-def fetch_news_from_fxtwitter_api(account, max_pages=2):
-    """دریافت تایم‌لاین عمومی X از API عمومی FxTwitter؛ بدون کلید و هزینه."""
-    base_url = f"https://api.fxtwitter.com/2/profile/{account}/statuses"
-    cursor = None
-    results = []
-    for _ in range(max_pages):
-        params = {"count": 100, "with_replies": "false"}
-        if cursor:
-            params["cursor"] = cursor
-        response = requests.get(
-            base_url, params=params,
-            headers={"User-Agent": "Mozilla/5.0 (compatible; NakamaIranNewsBot/1.0)",
-                     "Accept": "application/json"},
-            timeout=(12, 35),
-        )
-        response.raise_for_status()
-        data = response.json()
-        if not isinstance(data, dict) or data.get("code") not in (1, 200):
-            raise RuntimeError(f"FxTwitter API پاسخ معتبر نداد: {str(data)[:250]}")
-
-        statuses = data.get("results") or []
-        for status in statuses:
-            if not isinstance(status, dict) or status.get("type") == "tombstone":
-                continue
-            text_value = clean_html(str(status.get("text") or ""))
-            created = parse_feed_date(status.get("created_at") or status.get("createdAt"))
-            link = str(status.get("url") or "").strip()
-            status_id = str(status.get("id") or "").strip()
-            if not link and status_id:
-                link = f"https://x.com/{account}/status/{status_id}"
-            if not text_value or not link or not created or len(text_value) < 25:
-                continue
-            media = status.get("media") or {}
-            image_urls = [x.get("url") for x in (media.get("photos") or [])
-                          if isinstance(x, dict) and x.get("url")]
-            video_url = ""
-            for video in media.get("videos") or []:
-                if not isinstance(video, dict):
-                    continue
-                formats = sorted(video.get("formats") or [],
-                                 key=lambda x: x.get("bitrate", 0), reverse=True)
-                match = next((x.get("url") for x in formats
-                              if x.get("container") == "mp4" and x.get("url")), "")
-                if match:
-                    video_url = match
-                    break
-            results.append({
-                "title": text_value[:500], "description": text_value[:3000],
-                "link": link, "published": created.isoformat(),
-                "source": "X @" + account,
-                "image_urls": list(dict.fromkeys(image_urls))[:10],
-                "video_url": video_url,
-            })
-        next_cursor = (data.get("cursor") or {}).get("bottom")
-        if not statuses or not next_cursor or next_cursor == cursor:
-            break
-        cursor = next_cursor
-
-    results.sort(key=lambda item: item["published"], reverse=True)
-    print(f"[FxTwitter API] @{account} -> {len(results)} پست قابل‌استفاده.", flush=True)
-    return results
-
-
-def fetch_news_from_nitter_mirrors(account):
-    """مسیرهای محدود و رایگان Nitter/TeaPaw؛ خطای 429 را با درخواست‌های تکراری تشدید نمی‌کند."""
-    account = str(account).strip().lstrip("@")
-    feed_urls = [
-        f"https://teapawt.org/{account}/rss",
-        f"https://teapaw.org/{account}/rss",
-        f"https://teapawt.net/{account}/rss",
-        f"https://nitter.mie.foundation/{account}/rss",
-        f"https://nitter.netbub.com/{account}/rss",
-    ]
-    for feed_url in feed_urls:
-        try:
-            items = fetch_news_from_feed(feed_url)
-            if items:
-                print(f"[Nitter RSS] @{account}: دریافت موفق از {feed_url.split('/')[2]}.", flush=True)
-                return items
-        except Exception as ex:
-            print(f"[Nitter RSS] @{account} از {feed_url.split('/')[2]} ناموفق بود: {ex}", flush=True)
     return None
 
 
-def fetch_news_from_fxtwitter(account):
-    """چند مسیر عمومی FxTwitter/FxEmbed را به‌ترتیب امتحان می‌کند."""
-    feed_urls = [
-        f"https://fxtwitter.com/{account}/feed.xml?count=100&with_replies=0",
-        f"https://fixupx.com/{account}/feed.xml?count=100&with_replies=0",
-        f"https://fxtwitter.com/{account}/feed.atom.xml?count=100&with_replies=0",
-        f"https://fixupx.com/{account}/feed.atom.xml?count=100&with_replies=0",
-    ]
-    for feed_url in feed_urls:
-        items = fetch_news_from_feed(feed_url)
-        if items:
-            print(f"[FxTwitter RSS] @{account}: دریافت موفق از {feed_url.split('/')[2]}.", flush=True)
-            return items
-    try:
-        return fetch_news_from_fxtwitter_api(account)
-    except Exception as ex:
-        print(f"[خطای FxTwitter API] @{account}: {ex}", flush=True)
-        return None
-
-
-def fetch_source_news(source, route_params=None):
-    global X_ACCOUNT, X_FEED_PATH
-    X_ACCOUNT = source["account"]
-    # ابتدا مسیر معمولی RSSHub امتحان می‌شود. فقط برای منبع انیمه، اگر تمام
-    # آینه‌ها شکست خوردند، یک بار دیگر با Web API اجباری RSSHub تلاش می‌کنیم.
-    route = route_params or "exclude_replies"
-    route_candidates = [route]
-    if source.get("key") == "anime" and route_params is None:
-        route_candidates.append("forceWebApi=1&includeReplies=0&includeRts=0")
-
-    all_items = None
-    for route_index, candidate_route in enumerate(route_candidates):
-        X_FEED_PATH = f"/twitter/user/{X_ACCOUNT}/{candidate_route}"
-        if route_index > 0:
-            print(
-                f"[X/RSSHub] مسیر معمولی برای @{X_ACCOUNT} در دسترس نبود؛ "
-                "تلاش جایگزین با forceWebApi=1 شروع شد.",
-                flush=True,
-            )
-        for instance in RSSHUB_INSTANCES:
-            url = instance.rstrip("/") + X_FEED_PATH
-            items = fetch_news_from_feed(url)
-            if items is not None:
-                all_items = items
-                break
-        if all_items is not None:
-            break
-
-    if all_items is None:
-        print(
-            f"[X/RSSHub] آینه‌های RSSHub برای @{X_ACCOUNT} ناموفق بودند؛ "
-            "مسیرهای رایگان Nitter/TeaPaw بررسی می‌شوند.",
-            flush=True,
-        )
-        all_items = fetch_news_from_nitter_mirrors(X_ACCOUNT)
-
-    if all_items is None:
-        print(
-            f"[Nitter RSS] مسیرهای Nitter/TeaPaw برای @{X_ACCOUNT} ناموفق بودند؛ "
-            "مسیرهای رایگان FxTwitter RSS و API بررسی می‌شوند.",
-            flush=True,
-        )
-        all_items = fetch_news_from_fxtwitter(X_ACCOUNT)
-
-    if all_items is None:
-        print(
-            f"[X] دریافت پست‌های @{X_ACCOUNT} از تمام مسیرهای رایگان RSSHub/FxTwitter ناموفق بود؛ "
-            "هیچ خبری برای پردازش وجود ندارد.",
-            flush=True,
-        )
-        return []
-
-    all_items.sort(key=lambda x: x.get("published", ""))
-    return all_items
-
-
-class AIQuotaError(RuntimeError):
-    """توقف کنترل‌شده برای محدودیت سهمیه/سرعت یک ارائه‌دهنده هوش مصنوعی."""
-
-
-GeminiQuotaError = AIQuotaError
-
-
-def _retry_after_seconds(response):
-    value = response.headers.get("Retry-After", "").strip()
-    if not value:
-        return None
-    try:
-        return max(1, int(float(value)))
-    except (TypeError, ValueError):
+def get_current_video_ids():
+    ids = set()
+    for name, channel_id in YOUTUBE_CHANNELS.items():
         try:
-            dt = parsedate_to_datetime(value)
-            if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=timezone.utc)
-            return max(1, int((dt - datetime.now(timezone.utc)).total_seconds()))
-        except Exception:
-            return None
+            feed = feedparser.parse(get_rss_url(channel_id))
+            for entry in feed.entries[:10]:
+                video_id = getattr(entry, "yt_videoid", None) or entry.id.split(":")[-1]
+                ids.add(video_id)
+        except Exception as e:
+            print(f"خطا در گرفتن IDهای {name}: {e}", flush=True)
+    return ids
 
 
-def _next_pacific_midnight_seconds():
-    now = datetime.now(ZoneInfo("America/Los_Angeles"))
-    tomorrow = (now + timedelta(days=1)).date()
-    reset = datetime.combine(tomorrow, datetime.min.time(), tzinfo=ZoneInfo("America/Los_Angeles"))
-    return max(60, int((reset - now).total_seconds()))
-
-
-def gemini_request(payload):
-    """درخواست Gemini با تشخیص جداگانه RPM و RPD و ذخیره توقف در DB."""
-    global GEMINI_LAST_REQUEST_AT
-    pause_until = float(db_get_state("gemini_pause_until", db_get_state("gemini_429_pause_until", "0")) or 0)
-    if pause_until > time.time():
-        remaining = int(pause_until - time.time())
-        raise AIQuotaError(f"Gemini موقتاً متوقف است؛ حدود {remaining // 60 + 1} دقیقه دیگر.")
-    response = None
-    with GEMINI_REQUEST_LOCK:
-        for attempt in range(1, GEMINI_MAX_ATTEMPTS + 1):
-            wait_for = GEMINI_MIN_REQUEST_INTERVAL - (time.monotonic() - GEMINI_LAST_REQUEST_AT)
-            if wait_for > 0:
-                time.sleep(wait_for)
-            GEMINI_LAST_REQUEST_AT = time.monotonic()
-            response = requests.post(
-                GEMINI_URL,
-                headers={"x-goog-api-key": GEMINI_KEY, "Content-Type": "application/json"},
-                json=payload, timeout=120,
-            )
-            if response.status_code == 429:
-                try:
-                    detail = response.json().get("error", {}).get("message", "")
-                except Exception:
-                    detail = response.text[:500]
-                retry_after = _retry_after_seconds(response)
-                detail_lower = detail.lower()
-                if "rpd" in detail_lower or "per day" in detail_lower or "requests_per_day" in detail_lower or "daily" in detail_lower:
-                    cooldown = _next_pacific_midnight_seconds()
-                    reason = "سهمیه روزانه تمام شده"
-                elif "rpm" in detail_lower or "per minute" in detail_lower or "requests_per_minute" in detail_lower:
-                    cooldown = retry_after or 60
-                    reason = "محدودیت سرعت درخواست"
-                else:
-                    cooldown = retry_after or GEMINI_429_COOLDOWN_SECONDS
-                    reason = "محدودیت 429 با علت نامشخص"
-                if retry_after is not None:
-                    cooldown = max(cooldown, retry_after)
-                db_set_state("gemini_pause_until", str(time.time() + cooldown))
-                raise AIQuotaError(f"Gemini: {reason}؛ توقف {cooldown // 60} دقیقه‌ای. {detail[:220]}")
-            if response.status_code != 503 or attempt == GEMINI_MAX_ATTEMPTS:
-                break
-            time.sleep(20 * attempt)
-    return _extract_gemini_text(response)
-
-
-def sambanova_request(prompt):
-    """درخواست مستقل SambaNova از طریق API سازگار با OpenAI."""
-    global SAMBANOVA_LAST_REQUEST_AT
-    pause_until = float(db_get_state("sambanova_pause_until", "0") or 0)
-    if pause_until > time.time():
-        remaining = int(pause_until - time.time())
-        raise AIQuotaError(f"SambaNova موقتاً متوقف است؛ حدود {remaining // 60 + 1} دقیقه دیگر.")
-    if not SAMBANOVA_API_KEY:
-        raise RuntimeError("SAMBANOVA_API_KEY در Environment Variables تنظیم نشده است.")
-    with SAMBANOVA_REQUEST_LOCK:
-        wait_for = SAMBANOVA_MIN_REQUEST_INTERVAL - (time.monotonic() - SAMBANOVA_LAST_REQUEST_AT)
-        if wait_for > 0:
-            time.sleep(wait_for)
-        SAMBANOVA_LAST_REQUEST_AT = time.monotonic()
-        response = requests.post(
-            SAMBANOVA_URL,
-            headers={"Authorization": f"Bearer {SAMBANOVA_API_KEY}", "Content-Type": "application/json"},
-            json={
-                "model": SAMBANOVA_MODEL,
-                "messages": [
-                    {"role": "system", "content": "Follow the user's requested output format exactly. Return only the requested content; do not add markdown fences or unrelated fields."},
-                    {"role": "user", "content": prompt},
-                ],
-                "temperature": 0.2,
-                "max_tokens": 2048,
-            },
-            timeout=120,
-        )
-    # مدل‌های قدیمی Cloudflare ممکن است با HTTP 410 از رده خارج شده باشند.
-    # در این حالت بدون نیاز به تغییر Environment Variables یک بار با Gemma 4 امتحان می‌کنیم.
-    if response.status_code == 410 and "deprecated" in response.text.lower() and CLOUDFLARE_MODEL != CLOUDFLARE_FALLBACK_MODEL:
-        print(f"[Cloudflare] مدل {CLOUDFLARE_MODEL} منسوخ شده؛ تلاش مجدد با {CLOUDFLARE_FALLBACK_MODEL}.", flush=True)
-        retry_payload = response.request.body
+def check_new_videos(seen):
+    new_videos = []
+    for name, channel_id in YOUTUBE_CHANNELS.items():
         try:
-            import json as _json
-            retry_payload = _json.loads(retry_payload)
-            retry_payload["model"] = CLOUDFLARE_FALLBACK_MODEL
-        except Exception:
-            retry_payload = {"model": CLOUDFLARE_FALLBACK_MODEL, "messages": [
-                {"role": "system", "content": "Follow the user requested output format exactly. Return only the requested content; do not add markdown fences or unrelated fields."},
-                {"role": "user", "content": prompt}], "temperature": 0.2, "max_tokens": 2048, "stream": False}
-        response = requests.post(
-            CLOUDFLARE_URL,
-            headers={"Authorization": f"Bearer {CLOUDFLARE_API_TOKEN}", "Content-Type": "application/json"},
-            json=retry_payload,
-            timeout=120,
-        )
-
-    if response.status_code == 429:
-        retry_after = _retry_after_seconds(response) or 60
-        db_set_state("sambanova_pause_until", str(time.time() + retry_after))
-        raise AIQuotaError(f"SambaNova HTTP 429؛ تا {retry_after} ثانیه مکث. {response.text[:220]}")
-    if not response.ok:
-        raise RuntimeError(f"SambaNova HTTP {response.status_code}: {response.text[:500]}")
-    data = response.json()
-    try:
-        return data["choices"][0]["message"]["content"].strip()
-    except (KeyError, IndexError, TypeError, AttributeError):
-        raise RuntimeError("SambaNova پاسخ متنی قابل‌استفاده‌ای برنگرداند.")
-
-
-def cloudflare_request(prompt):
-    """درخواست Cloudflare Workers AI از endpoint سازگار با OpenAI."""
-    global CLOUDFLARE_LAST_REQUEST_AT
-    if not CLOUDFLARE_API_TOKEN:
-        raise RuntimeError("CLOUDFLARE_API_TOKEN در Environment Variables تنظیم نشده است.")
-    if not CLOUDFLARE_ACCOUNT_ID:
-        raise RuntimeError("CLOUDFLARE_ACCOUNT_ID در Environment Variables تنظیم نشده است.")
-
-    pause_until = float(db_get_state("cloudflare_pause_until", "0") or 0)
-    if pause_until > time.time():
-        remaining = int(pause_until - time.time())
-        raise AIQuotaError(f"Cloudflare موقتاً متوقف است؛ حدود {remaining // 60 + 1} دقیقه دیگر.")
-
-    with CLOUDFLARE_REQUEST_LOCK:
-        wait_for = CLOUDFLARE_MIN_REQUEST_INTERVAL - (time.monotonic() - CLOUDFLARE_LAST_REQUEST_AT)
-        if wait_for > 0:
-            time.sleep(wait_for)
-        CLOUDFLARE_LAST_REQUEST_AT = time.monotonic()
-        response = requests.post(
-            CLOUDFLARE_URL,
-            headers={"Authorization": f"Bearer {CLOUDFLARE_API_TOKEN}", "Content-Type": "application/json"},
-            json={
-                "model": CLOUDFLARE_MODEL,
-                "messages": [
-                    {"role": "system", "content": "Follow the user requested output format exactly. Return only the requested content; do not add markdown fences or unrelated fields."},
-                    {"role": "user", "content": prompt},
-                ],
-                "temperature": 0.2,
-                "max_tokens": 2048,
-                # Gemma 4 may put all generated text in reasoning_content
-                # and leave message.content empty when thinking is enabled.
-                # Disable thinking so the bot receives usable final content.
-                "chat_template_kwargs": {"enable_thinking": False, "clear_thinking": True},
-                "stream": False,
-            },
-            timeout=120,
-        )
-
-    # مدل‌های قدیمی Cloudflare ممکن است با HTTP 410 از رده خارج شده باشند.
-    # در این حالت بدون نیاز به تغییر Environment Variables یک بار با Gemma 4 امتحان می‌کنیم.
-    if response.status_code == 410 and "deprecated" in response.text.lower() and CLOUDFLARE_MODEL != CLOUDFLARE_FALLBACK_MODEL:
-        print(f"[Cloudflare] مدل {CLOUDFLARE_MODEL} منسوخ شده؛ تلاش مجدد با {CLOUDFLARE_FALLBACK_MODEL}.", flush=True)
-        retry_payload = response.request.body
-        try:
-            import json as _json
-            retry_payload = _json.loads(retry_payload)
-            retry_payload["model"] = CLOUDFLARE_FALLBACK_MODEL
-        except Exception:
-            retry_payload = {"model": CLOUDFLARE_FALLBACK_MODEL, "messages": [
-                {"role": "system", "content": "Follow the user requested output format exactly. Return only the requested content; do not add markdown fences or unrelated fields."},
-                {"role": "user", "content": prompt}], "temperature": 0.2, "max_tokens": 2048,
-                "chat_template_kwargs": {"enable_thinking": False, "clear_thinking": True}, "stream": False}
-        response = requests.post(
-            CLOUDFLARE_URL,
-            headers={"Authorization": f"Bearer {CLOUDFLARE_API_TOKEN}", "Content-Type": "application/json"},
-            json=retry_payload,
-            timeout=120,
-        )
-
-    if response.status_code == 429:
-        retry_after = _retry_after_seconds(response) or 60
-        db_set_state("cloudflare_pause_until", str(time.time() + retry_after))
-        raise AIQuotaError(f"Cloudflare Workers AI HTTP 429؛ تا {retry_after} ثانیه مکث. {response.text[:220]}")
-    if response.status_code in (500, 502, 503, 504):
-        raise RuntimeError(f"Cloudflare Workers AI موقتاً در دسترس نیست (HTTP {response.status_code}): {response.text[:300]}")
-    if not response.ok:
-        body_preview = (response.text or "<بدون بدنه>")[:500]
-        raise RuntimeError(
-            f"Cloudflare Workers AI HTTP {response.status_code}; "
-            f"Content-Type={response.headers.get('Content-Type', 'نامشخص')}; "
-            f"پاسخ: {body_preview}"
-        )
-
-    # بعضی پاسخ‌های Workers AI ممکن است با HTTP موفق اما بدنه خالی،
-    # HTML یا JSON با ساختار متفاوت برگردند. خطای خام JSON را به‌جای
-    # پیام مبهم 'Expecting value' به خطای قابل‌تشخیص تبدیل می‌کنیم.
-    body = response.text or ""
-    if not body.strip():
-        raise RuntimeError(
-            f"Cloudflare پاسخ خالی برگرداند (HTTP {response.status_code}, "
-            f"Content-Type={response.headers.get('Content-Type', 'نامشخص')})."
-        )
-    try:
-        data = response.json()
-    except ValueError:
-        raise RuntimeError(
-            f"پاسخ Cloudflare JSON معتبر نبود (HTTP {response.status_code}, "
-            f"Content-Type={response.headers.get('Content-Type', 'نامشخص')}): "
-            f"{body[:350]!r}"
-        )
-
-    # ساختار استاندارد OpenAI-compatible و ساختار قدیمی Workers AI را پوشش بده.
-    content = None
-    try:
-        content = data.get("choices", [])[0].get("message", {}).get("content")
-    except (AttributeError, IndexError, TypeError):
-        content = None
-    if not content and isinstance(data.get("result"), dict):
-        result = data["result"]
-        try:
-            content = result.get("choices", [])[0].get("message", {}).get("content")
-        except (AttributeError, IndexError, TypeError):
-            content = None
-        if not content:
-            content = result.get("response")
-    if isinstance(content, list):
-        content = "\n".join(
-            str(part.get("text", "")) for part in content if isinstance(part, dict)
-        )
-    if not isinstance(content, str) or not content.strip():
-        raise RuntimeError(
-            "Cloudflare پاسخ JSON داد اما متن مدل خالی بود یا ساختار ناشناخته داشت: "
-            f"{json.dumps(data, ensure_ascii=False)[:500]}"
-        )
-    return content.strip()
-
-
-def translate_source_item(source, item, provider="gemini"):
-    published = parse_feed_date(item.get("published"))
-    published_local = published.astimezone(ZoneInfo(TIMEZONE)).strftime("%Y-%m-%d %H:%M") if published else "نامشخص"
-    prompt = f"""
-تو دبیر و مترجم خبری حرفه‌ای کانال تلگرامی «ناکاما ایران» هستی. خروجی باید آماده انتشار، دقیق، روان و بدون حاشیه باشد.
-دسته خبر: {source['name']}
-حساب/بستر منبع: {source['account']}
-عنوان اصلی پست: {item['title']}
-متن اصلی پست: {item['description']}
-زمان انتشار: {published_local}
-
-وظیفه:
-1) محتوای منبع را کامل بفهم و سپس به فارسی طبیعی، حرفه‌ای و خوش‌خوان بازنویسی/ترجمه کن؛ ترجمه کلمه‌به‌کلمه و ماشینی ننویس.
-2) یک تیتر کوتاه، جذاب، دقیق و غیرتکراری بنویس که اصل اتفاق را روشن کند. تیتر نباید عیناً در متن summary تکرار شود یا با اغراق، اهمیت خبر را بیشتر از واقعیت نشان دهد.
-3) متن summary را مثل یک پست خبری آماده انتشار تنظیم کن، نه یک خلاصه خشک. اطلاعات مرتبط را به ترتیب اهمیت بچین و در صورت وجود چند محور مستقل، آن‌ها را با بخش‌های کوتاه و موضوعی از هم جدا کن.
-4) اگر منبع چند نوع اطلاعات دارد، از زیرعنوان‌های کوتاه و مرتبط استفاده کن؛ برای نمونه «🔎 جزئیات ماجرا»، «📖 درباره اثر»، «🎬 زمان انتشار» یا «📊 آمار و رتبه‌بندی». فقط عنوان‌هایی را به کار ببر که واقعاً با اطلاعات منبع پُر می‌شوند؛ این مثال‌ها را عیناً و بی‌دلیل تکرار نکن.
-5) بخش‌بندی را به‌زور به خبرهای کوتاه تحمیل نکن. اگر منبع فقط یک خبر ساده دارد، آن را در یک یا دو پاراگراف منسجم بنویس. اگر چند جزئیات یا محور مهم دارد، از ۲ تا ۴ بخش کوتاه استفاده کن. هر بخش باید اطلاعات تازه و مفید داشته باشد، نه تکرار بخش قبلی.
-6) در صورت وجود اطلاعات کافی، علاوه بر اصل اتفاق، زمینه یا اهمیت آن را نیز توضیح بده؛ مثلاً مشخص کن رتبه‌بندی مربوط به چیست، یک اثر چه ویژگی‌ای دارد یا یک اعلامیه چه پیامدی دارد. اگر منبع این زمینه را ارائه نکرده، ابهام را حفظ کن و چیزی از خودت نساز.
-7) نام رسمی انیمه‌ها، فیلم‌ها، سریال‌ها، اشخاص، شخصیت‌ها، استودیوها و آثار را تا حد امکان با املای اصلی حفظ کن. اعداد، تاریخ‌ها، نام رویدادها و جزئیات مهم را دقیق نگه دار.
-8) هیچ رویداد، تاریخ، نقل‌قول، دلیل، واکنش، اسم، رتبه یا جزئیاتی را که در منبع یا داده‌های صریح آن وجود ندارد اختراع نکن. اگر منبع کوتاه است، فقط همان اطلاعات قطعی را با نثر روان بیان کن؛ برای طولانی‌تر کردن متن اطلاعات جعلی نساز.
-9) برای زیبایی بصری، از ۲ تا ۵ ایموجی مرتبط و متنوع در کل summary استفاده کن؛ ایموجی را در ابتدای بخش یا کنار موضوع مربوط قرار بده. از ردیف‌کردن ایموجی‌ها، تکرار بی‌دلیل آن‌ها و تزئینات نامرتبط خودداری کن.
-10) بین بخش‌های مستقل یک خط جداکننده کوتاه مثل «┄┄┄┄┄┄┄┄» قرار بده تا متن در تلگرام خوش‌خوان باشد. از Markdown، تگ HTML، بولد، هشتگ، لینک و امضای تبلیغاتی استفاده نکن؛ قالب انتشار این موارد را جداگانه اضافه می‌کند.
-11) از مقدمه‌های کلیشه‌ای، نظر شخصی، منبع‌نویسی و عبارت‌هایی مثل «طبق گزارش‌ها» مگر آنکه در متن منبع آمده باشد، خودداری کن.
-12) اگر پست صرفاً تبلیغ، لینک بدون توضیح، متن نامفهوم یا فاقد خبر قابل‌تأیید است، دقیقاً NO_VERIFIED_NEWS برگردان.
-
-خروجی فقط یک JSON معتبر و بدون Markdown باشد:
-{{"title":"تیتر فارسی دقیق و جذاب","summary":"متن خبری روان و وفادار به منبع"}}
-""".strip()
-    if provider == "sambanova":
-        raw = sambanova_request(prompt)
-    elif provider == "cloudflare":
-        raw = cloudflare_request(prompt)
-    elif provider == "gemini":
-        if not GEMINI_KEY:
-            raise RuntimeError("GEMINI_KEY تنظیم نشده است.")
-        payload = {
-            "contents": [{"parts": [{"text": prompt}]}],
-            "generationConfig": {"temperature": 0.2, "maxOutputTokens": 2048, "responseMimeType": "application/json"},
-        }
-        raw = gemini_request(payload)
-    else:
-        raise ValueError("ارائه‌دهنده هوش مصنوعی ناشناخته است.")
-    parsed = _parse_news_json(raw)
-    if "NO_VERIFIED_NEWS" in raw or parsed is None:
-        return None
-    return parsed
-
-
-def review_message_text(source, item, title, body):
-    link = html.escape(item["link"], quote=True)
-    source_title = e(item.get("title", "پست منبع")[:160])
-    published = parse_feed_date(item.get("published"))
-    date_text = published.astimezone(ZoneInfo(TIMEZONE)).strftime("%Y/%m/%d %H:%M") if published else "نامشخص"
-    source_link_line = ("🔗 لینک عمومی پیام در دسترس نیست؛ رسانه از پیام فورواردشده دریافت شده است"
-                        if item["link"].startswith("forwarded://")
-                        else f"🔗 <a href=\"{link}\">مشاهده پست اصلی</a>")
-    return (
-        f"📝 <b>بازبینی خبر | {e(source['name'])}</b>\n━━━━━━━━━━━━━━\n\n"
-        f"✨ <b>{e(title)}</b>\n\n{e(body)}\n\n━━━━━━━━━━━━━━\n"
-        f"🕒 زمان پست اصلی: {e(date_text)}\n"
-        f"{source_link_line}\n\n"
-        "✏️ برای اصلاح، دکمه «اصلاح متن» را بزنید و متن کامل جایگزین را ارسال کنید.\n"
-        "✅ با تأیید، خبر فوراً منتشر می‌شود؛ بدون تأیید شما منتشر نخواهد شد."
-    )
-
-
-def fetch_instagram_post_metadata(post_url):
-    """تلاش برای دریافت متن و رسانه یک پست عمومی اینستاگرام از متادیتای صفحه."""
-    response = requests.get(
-        post_url,
-        headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36",
-                 "Accept-Language": "en-US,en;q=0.9"},
-        timeout=30,
-    )
-    response.raise_for_status()
-    metadata = {}
-    for tag in re.findall(r"<meta\b[^>]*>", response.text, flags=re.I):
-        attrs = {k.lower(): html.unescape(v) for k, v in re.findall(r'([\w:-]+)=["\'](.*?)["\']', tag)}
-        key = attrs.get("property") or attrs.get("name")
-        if key:
-            metadata[key.lower()] = attrs.get("content", "")
-    title = metadata.get("og:title", "Instagram post")
-    description = metadata.get("og:description") or metadata.get("description") or title
-    image_url = metadata.get("og:image", "")
-    video_url = metadata.get("og:video") or metadata.get("og:video:secure_url") or ""
-    if len(clean_html(description)) < 20 and not image_url and not video_url:
-        raise RuntimeError("اینستاگرام اطلاعات عمومی پست را برنگرداند؛ احتمالاً ورود به حساب یا دسترسی خاص لازم است.")
-    return {
-        "title": clean_html(title)[:500] or "Instagram post",
-        "description": clean_html(description)[:3000] or clean_html(title)[:3000],
-        "link": post_url,
-        "published": datetime.now(timezone.utc).isoformat(),
-        "source": "Instagram",
-        "image_urls": [image_url] if image_url.startswith("https://") else [],
-        "video_url": video_url if video_url.startswith("https://") else "",
-    }
-
-
-
-def fetch_youtube_video_metadata(video_id):
-    """Fetch public YouTube metadata without downloading the audiovisual file."""
-    canonical = f"https://www.youtube.com/watch?v={video_id}"
-    title, channel, description = "", "YouTube", ""
-    thumbnail = f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"
-    try:
-        response = requests.get("https://www.youtube.com/oembed",
-            params={"url": canonical, "format": "json"},
-            headers={"User-Agent": "Mozilla/5.0 NakamaIranBot/1.0"}, timeout=(10, 20))
-        response.raise_for_status()
-        data = response.json()
-        title = clean_html(data.get("title", ""))
-        channel = clean_html(data.get("author_name", "YouTube")) or "YouTube"
-        thumbnail = data.get("thumbnail_url") or thumbnail
-    except Exception as ex:
-        print(f"[YOUTUBE OEMBED] {video_id}: {ex}", flush=True)
-    try:
-        response = requests.get(canonical,
-            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36", "Accept-Language": "en-US,en;q=0.9"},
-            timeout=(12, 25))
-        response.raise_for_status()
-        meta = {}
-        for tag in re.findall(r"<meta\b[^>]*>", response.text, flags=re.I):
-            attrs = {k.lower(): html.unescape(v) for k, v in re.findall(r"([\w:-]+)=[\"'](.*?)[\"']", tag)}
-            key = attrs.get("property") or attrs.get("name")
-            if key:
-                meta[key.lower()] = attrs.get("content", "")
-        title = title or clean_html(meta.get("og:title", ""))
-        description = clean_html(meta.get("og:description") or meta.get("description") or "")
-        thumbnail = meta.get("og:image") or thumbnail
-        channel = clean_html(meta.get("author") or channel) or "YouTube"
-    except Exception as ex:
-        print(f"[YOUTUBE PAGE] {video_id}: {ex}", flush=True)
-    if not title:
-        raise RuntimeError("اطلاعات عمومی این ویدئوی YouTube دریافت نشد؛ ممکن است ویدئو خصوصی، حذف‌شده یا محدود باشد.")
-    if len(description) < 30:
-        raise RuntimeError("عنوان ویدئو دریافت شد، اما توضیحات عمومی کافی برای ساخت خبر وجود ندارد؛ برای جلوگیری از تولید اطلاعات حدسی، این لینک پردازش نشد.")
-    return {"title": title[:500], "description": description[:5000],
-            "link": canonical, "published": datetime.now(timezone.utc).isoformat(),
-            "source": f"YouTube / {channel}",
-            "image_urls": [thumbnail] if thumbnail.startswith("https://") else [],
-            "video_url": ""}
-
-def parse_supported_post_url(post_url):
-    """تشخیص لینک عمومی پست از X، Instagram، Telegram یا YouTube."""
-    value = post_url.strip().rstrip("/ ")
-    m = re.search(r"https?://(?:www\.)?(?:x\.com|twitter\.com)/([A-Za-z0-9_]+)/status/(\d+)", value, re.I)
-    if m:
-        account, post_id = m.group(1), m.group(2)
-        return {"platform": "x", "account": account, "post_id": post_id,
-                "canonical": f"https://x.com/{account}/status/{post_id}",
-                "feed_path": f"/twitter/tweet/{account}/status/{post_id}",
-                "name": f"پست X از @{account}"}
-    m = re.search(r"https?://(?:www\.)?instagram\.com/(?:p|reel|tv)/([A-Za-z0-9_-]+)", value, re.I)
-    if m:
-        shortcode = m.group(1)
-        post_kind = re.search(r"instagram\.com/(p|reel|tv)/", value, re.I).group(1).lower()
-        return {"platform": "instagram", "account": "Instagram", "post_id": shortcode,
-                "canonical": f"https://www.instagram.com/{post_kind}/{shortcode}/",
-                "feed_path": "",
-                "name": "پست منتخب اینستاگرام"}
-    # YouTube watch, youtu.be, Shorts, Live and Embed URLs.
-    youtube_patterns = [
-        r"https?://(?:www\.|m\.)?youtube\.com/watch\?(?:[^#\s]*&)?v=([A-Za-z0-9_-]{11})",
-        r"https?://youtu\.be/([A-Za-z0-9_-]{11})",
-        r"https?://(?:www\.|m\.)?youtube\.com/(?:shorts|live|embed)/([A-Za-z0-9_-]{11})",
-    ]
-    for pattern in youtube_patterns:
-        match = re.search(pattern, value, re.I)
-        if match:
-            video_id = match.group(1)
-            return {"platform": "youtube", "account": "YouTube", "post_id": video_id,
-                    "canonical": f"https://www.youtube.com/watch?v={video_id}",
-                    "feed_path": "", "name": "ویدئوی منتخب YouTube"}
-    raise ValueError("لینک پشتیبانی نمی‌شود. از این بخش فقط لینک عمومی X، Instagram یا YouTube را بفرست؛ پیام تلگرام را با دکمه فوروارد دریافت می‌کنیم.")
-
-
-def process_direct_post(post_url, provider="gemini", review_chat_id=None):
-    """یک پست مشخص از لینک ارسالی را دریافت و برای بازبینی آماده می‌کند."""
-    info = parse_supported_post_url(post_url)
-    source = {
-        "key": f"direct_{info['platform']}_{info['account'].lower()}",
-        "name": info["name"], "account": info["account"],
-        "hashtags": "#ناکاما_ایران #اخبار #انیمه #فیلم_و_سریال",
-        "heading": "📰 پست منتخب ناکاماایران",
-    }
-    if info["platform"] == "instagram":
-        item = fetch_instagram_post_metadata(info["canonical"])
-    elif info["platform"] == "youtube":
-        item = fetch_youtube_video_metadata(info["post_id"])
-    else:
-        items = None
-        last_error = None
-        for instance in RSSHUB_INSTANCES:
-            # هر آینه را حداکثر دو بار امتحان کن؛ یک timeout موقت نباید کل لینک را خراب کند.
-            for attempt in range(2):
-                try:
-                    items = fetch_news_from_feed(instance.rstrip("/") + info["feed_path"])
-                    if items:
-                        break
-                    last_error = f"{instance}: فید خالی یا غیرقابل‌خواندن بود"
-                except Exception as ex:
-                    last_error = ex
-                if attempt == 0:
-                    time.sleep(2)
-            if items:
-                break
-        if not items:
-            raise RuntimeError(f"دریافت پست از لینک ناموفق بود؛ ممکن است پست خصوصی/حذف‌شده باشد یا RSSHub آن را پشتیبانی نکند. {last_error or ''}")
-        item = next((x for x in items if info["post_id"] in x.get("link", "")), None)
-        if item is None:
-            raise RuntimeError("پست موردنظر در خروجی منبع پیدا نشد؛ لینک یا دسترسی عمومی آن را بررسی کن.")
-    item["link"] = info["canonical"]
-    item["title"] = item.get("title") or info["name"]
-    review_chat = str(review_chat_id or REVIEW_CHAT_ID or next(iter(ADMIN_USER_IDS), ""))
-    if not review_chat:
-        raise RuntimeError("برای بازبینی خبر مستقیم، REVIEW_CHAT_ID یا ADMIN_USER_IDS تنظیم نشده است.")
-    row_id = db_claim_news(source, item, review_chat)
-    if row_id is None:
-        print(f"[NEWS] لینک مستقیم قبلاً پردازش شده است: {item['link']}", flush=True)
-        return 0
-    try:
-        translated = translate_source_item(source, item, provider=provider)
-        if translated is None:
-            db_set_pending_status(row_id, "rejected")
-            db_add_seen(source["key"], item)
-            return 0
-        if not db_complete_claim(row_id, translated["title"], translated["summary"]):
-            raise RuntimeError("رزرو خبر مستقیم پیش از تکمیل از دست رفت.")
-    except Exception:
-        db_set_pending_status(row_id, "failed")
-        raise
-    review_text = review_message_text(source, item, translated["title"], translated["summary"])
-    keyboard = {"inline_keyboard": [
-        [{"text": "✅ تأیید و انتشار", "callback_data": f"approve_news:{row_id}"},
-         {"text": "❌ رد خبر", "callback_data": f"reject_news:{row_id}"}],
-        [{"text": "✏️ اصلاح متن", "callback_data": f"edit_news:{row_id}"}],
-        [{"text": "🏠 صفحه اصلی", "callback_data": "home"}],
-    ]}
-    review_result = tg("sendMessage", chat_id=review_chat, text=review_text,
-                       parse_mode="HTML", reply_markup=keyboard,
-                       link_preview_options={"is_disabled": True})
-    if not review_result or not review_result.get("ok"):
-        db_set_pending_status(row_id, "review_error")
-        raise RuntimeError("ارسال لینک برای بازبینی به گفت‌وگوی خصوصی ناموفق بود.")
-    review_message_id = review_result["result"]["message_id"]
-    with db_connect() as conn:
-        with conn.cursor() as cur:
-            cur.execute("UPDATE news_pending SET review_chat_id=%s, review_message_id=%s WHERE id=%s",
-                        (review_chat, review_message_id, row_id))
-        conn.commit()
-    print(f"[NEWS] پست منتخب {info['platform']} با {provider} برای بازبینی ارسال شد.", flush=True)
-    return 1
-
-
-def get_today_unseen_items(source):
-    items = fetch_source_news(source) or []
-    today_tehran = datetime.now(ZoneInfo(TIMEZONE)).date()
-    eligible = []
-    for item in items:
-        published = parse_feed_date(item.get("published"))
-        if published and published.astimezone(ZoneInfo(TIMEZONE)).date() == today_tehran:
-            if not db_is_seen_or_pending(source["key"], item["link"]):
-                eligible.append(item)
-    return eligible, len(items), today_tehran
-
-
-def channels_status_text():
-    rows = db_get_today_pending()
-    if not rows:
-        return "📭 امروز پست تأییدنشده‌ای در صف نداریم."
-    lines = [f"📋 پست‌های منتشرنشده امروز: {len(rows)} مورد", ""]
-    for row_id, source_key, title, post_url, created_at in rows:
-        source = next((x for x in NEWS_SOURCES if x["key"] == source_key), None)
-        name = source["name"] if source else source_key
-        local_time = created_at.astimezone(ZoneInfo(TIMEZONE)).strftime("%H:%M") if created_at else "--:--"
-        lines.append(f"• #{row_id} | {name} | {local_time} | {title[:100]}\n{post_url}")
-    return "\n\n".join(lines)
-
-
-def process_source(source, provider="gemini", review_chat_id=None):
-    """یک خبر را رزرو می‌کند، با موتور انتخابی آماده بازبینی می‌سازد و از پردازش موازی تکراری جلوگیری می‌کند."""
-    print(f"[NEWS] بررسی دستی @{source['account']} با {provider}", flush=True)
-    candidates, total, today_tehran = get_today_unseen_items(source)
-    print(
-        f"[NEWS] تاریخ مبنا: {today_tehran.isoformat()} ({TIMEZONE})؛ "
-        f"{len(candidates)} پست جدیدِ بدون سابقه (از {total} پست فید). سقف این اجرا: 1.",
-        flush=True,
-    )
-    # بازبینی را به همان ادمینی بفرست که عملیات را آغاز کرده است؛ در غیر این صورت ادمین دوم دکمه‌ها را نمی‌بیند.
-    review_chat = str(review_chat_id or REVIEW_CHAT_ID or next(iter(ADMIN_USER_IDS), ""))
-    if not review_chat:
-        raise RuntimeError("برای دریافت پست‌های بازبینی، REVIEW_CHAT_ID یا ADMIN_USER_IDS باید تنظیم باشد.")
-    if not candidates:
-        return 0
-
-    item = candidates[0]
-    row_id = db_claim_news(source, item, review_chat)
-    if row_id is None:
-        print(f"[NEWS] این لینک قبلاً توسط یک موتور دیگر رزرو/پردازش شده است: {item['link']}", flush=True)
-        return 0
-    try:
-        translated = translate_source_item(source, item, provider=provider)
-        if translated is None:
-            print(f"[NEWS] محتوای قابل ترجمه نبود؛ رد شد: {item['link']}", flush=True)
-            db_set_pending_status(row_id, "rejected")
-            db_add_seen(source["key"], item)
-            return 0
-
-        if not db_complete_claim(row_id, translated['title'], translated['summary']):
-            raise RuntimeError("رزرو خبر پیش از تکمیل از دست رفت؛ برای جلوگیری از انتشار تکراری متوقف شد.")
-        review_text = review_message_text(source, item, translated['title'], translated['summary'])
-        keyboard = {"inline_keyboard": [
-            [
-                {"text": "✅ تأیید و انتشار", "callback_data": f"approve_news:{row_id}"},
-                {"text": "❌ رد خبر", "callback_data": f"reject_news:{row_id}"},
-            ],
-            [{"text": "✏️ اصلاح متن", "callback_data": f"edit_news:{row_id}"}],
-            [{"text": "🏠 صفحه اصلی", "callback_data": "home"}],
-        ]}
-        review_result = tg(
-            "sendMessage", chat_id=review_chat, text=review_text,
-            parse_mode="HTML", reply_markup=keyboard,
-            link_preview_options={"is_disabled": True},
-        )
-        if not review_result or not review_result.get("ok"):
-            db_set_pending_status(row_id, "review_error")
-            raise RuntimeError("ارسال پیام بازبینی ناموفق بود؛ شناسه چت و شروع گفت‌وگو با ربات را بررسی کن.")
-        review_message_id = review_result["result"]["message_id"]
-        with db_connect() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "UPDATE news_pending SET review_chat_id=%s, review_message_id=%s WHERE id=%s",
-                    (str(review_chat), review_message_id, row_id),
-                )
-            conn.commit()
-        print(f"[NEWS] خبر {row_id} برای بازبینی ارسال شد؛ موتورهای دیگر این لینک را دوباره پردازش نمی‌کنند.", flush=True)
-        return 1
-    except AIQuotaError as ex:
-        db_set_pending_status(row_id, "failed")
-        print(f"[NEWS BATCH STOP] @{source['account']} {item.get('link')}: {ex}", flush=True)
-        return 0
-    except Exception as ex:
-        # خطای فنی اجازه می‌دهد بعداً همان خبر دوباره تلاش شود؛ تا آن زمان خبر به موتور دیگری واگذار نمی‌شود.
-        try:
-            db_set_pending_status(row_id, "failed")
-        except Exception:
-            pass
-        print(f"[NEWS ITEM ERROR] @{source['account']} {item.get('link')}: {ex}", flush=True)
-        raise
-
-
-
-def translate_onepiece_fact(item, provider="gemini"):
-    """Turn one randomly selected source post into a concise, source-grounded One Piece fact."""
-    prompt = f"""
-تو نویسنده بخش «فکت وان‌پیس» کانال ناکاما ایران هستی.
-از اطلاعات همین پست، فقط در صورتی که یک نکته مشخص و قابل‌استناد درباره One Piece وجود دارد، یک فکت جذاب و مستقل بساز.
-عنوان منبع: {item.get('title', '')}
-متن منبع: {item.get('description', '')}
-
-قواعد:
-- خروجی باید یک فکت واقعی و مشخص درباره مانگا، انیمه، شخصیت‌ها، جهان داستان، تولید یا سازندگان One Piece باشد.
-- فقط از اطلاعات صریح منبع استفاده کن؛ هیچ جزئیات، عدد، تاریخ، رابطه، نقل‌قول یا پشت‌صحنه‌ای را حدس نزن.
-- متن را به فارسی طبیعی و روان بنویس؛ نام رسمی شخصیت‌ها و آثار را با املای انگلیسی حفظ کن.
-- تیتر کوتاه و کنجکاوی‌برانگیز باشد، اما گمراه‌کننده یا اغراق‌آمیز نباشد.
-- توضیح فکت حداقل دو جمله مرتبط باشد، اگر منبع به اندازه کافی اطلاعات دارد. در غیر این صورت فقط اطلاعات قطعی را بنویس.
-- اسپویلر مهم داستانی را در تیتر لو نده؛ اگر خود منبع حاوی اسپویلر مهم است، در ابتدای متن هشدار «⚠️ هشدار اسپویلر» بگذار.
-- فقط ۱ تا ۳ ایموجی مرتبط و طبیعی استفاده کن. هشتگ، منبع‌نویسی و مقدمه کلیشه‌ای ننویس.
-- اگر متن منبع فکت مشخص و قابل‌تأییدی درباره One Piece ندارد، دقیقاً NO_VERIFIED_NEWS برگردان.
-
-فقط JSON معتبر و بدون Markdown:
-{{"title":"تیتر فکت","summary":"توضیح فکت"}}
-""".strip()
-    if provider == "sambanova":
-        raw = sambanova_request(prompt)
-    elif provider == "cloudflare":
-        raw = cloudflare_request(prompt)
-    elif provider == "gemini":
-        if not GEMINI_KEY:
-            raise RuntimeError("GEMINI_KEY تنظیم نشده است.")
-        payload = {"contents": [{"parts": [{"text": prompt}]}],
-                   "generationConfig": {"temperature": 0.25, "maxOutputTokens": 1500,
-                                        "responseMimeType": "application/json"}}
-        raw = gemini_request(payload)
-    else:
-        raise ValueError("ارائه‌دهنده هوش مصنوعی ناشناخته است.")
-    parsed = _parse_news_json(raw)
-    if "NO_VERIFIED_NEWS" in raw or parsed is None:
-        return None
-    return parsed
-
-
-def fetch_pewpiece_from_fxtwitter_api(max_pages=3):
-    """Fetch recent Pewpiece timeline pages from the documented FxTwitter API."""
-    base_url = "https://api.fxtwitter.com/2/profile/pewpiece/statuses"
-    cursor = None
-    results = []
-    for page in range(max_pages):
-        params = {"count": 100, "with_replies": "false"}
-        if cursor:
-            params["cursor"] = cursor
-        response = requests.get(
-            base_url,
-            params=params,
-            headers={"User-Agent": "Mozilla/5.0 (compatible; NakamaIranNewsBot/1.0)",
-                     "Accept": "application/json"},
-            timeout=(15, 45),
-        )
-        response.raise_for_status()
-        data = response.json()
-        if not isinstance(data, dict) or data.get("code") not in (1, 200):
-            raise RuntimeError(f"FxTwitter API پاسخ معتبر نداد: {str(data)[:300]}")
-        statuses = data.get("results") or []
-        for status in statuses:
-            if not isinstance(status, dict) or status.get("type") == "tombstone":
-                continue
-            text_value = clean_html(str(status.get("text") or ""))
-            link = str(status.get("url") or "").strip()
-            created = status.get("created_at") or status.get("createdAt")
-            if not link and status.get("id"):
-                link = f"https://x.com/pewpiece/status/{status['id']}"
-            if not text_value or not link or not created:
-                continue
-            media = status.get("media") or {}
-            image_urls = []
-            for photo in media.get("photos") or []:
-                if isinstance(photo, dict) and photo.get("url"):
-                    image_urls.append(photo["url"])
-            video_url = ""
-            for video in media.get("videos") or []:
-                if not isinstance(video, dict):
+            feed = feedparser.parse(get_rss_url(channel_id))
+            for entry in feed.entries[:8]:
+                video_id = getattr(entry, "yt_videoid", None) or entry.id.split(":")[-1]
+                if video_id in seen:
                     continue
-                for fmt in sorted(video.get("formats") or [], key=lambda x: x.get("bitrate", 0), reverse=True):
-                    if fmt.get("container") == "mp4" and fmt.get("url"):
-                        video_url = fmt["url"]
-                        break
-                if video_url:
-                    break
-            results.append({
-                "title": text_value[:500],
-                "description": text_value[:3000],
-                "link": link,
-                "published": str(created),
-                "source": "X @pewpiece",
-                "image_urls": image_urls[:10],
-                "video_url": video_url,
-            })
-        cursor_data = data.get("cursor") or {}
-        next_cursor = cursor_data.get("bottom")
-        if not statuses or not next_cursor or next_cursor == cursor:
-            break
-        cursor = next_cursor
-    results.sort(key=lambda item: item.get("published", ""), reverse=True)
-    return results
+                title = entry.title
+                link = entry.link
+                published_dt = parse_published(entry)
+                thumbnail = None
+                if hasattr(entry, "media_thumbnail") and entry.media_thumbnail:
+                    thumbnail = entry.media_thumbnail[0]["url"]
+                    thumbnail = thumbnail.replace("hqdefault.jpg", "maxresdefault.jpg")
+                new_videos.append({
+                    "id": video_id,
+                    "title": title,
+                    "link": link,
+                    "channel": name,
+                    "published": published_dt.isoformat() if published_dt else "",
+                    "thumbnail": thumbnail,
+                })
+        except Exception as e:
+            print(f"[{datetime.now()}] خطا در چک کردن {name}: {e}", flush=True)
+    return new_videos
 
 
-def process_onepiece_fact(provider="gemini", review_chat_id=None):
-    """Choose a random publication date from available unseen Pewpiece posts, then a random post on that date."""
-    source = _source_for_key("onepiece_fact")
-    items = []
+def send_to_telegram(video):
+    caption = (
+        f"🎬 <b>{video['title']}</b>\n\n"
+        f"📺 کانال: <b>{video['channel']}</b>\n"
+        f"🔗 {video['link']}"
+    )
     try:
-        items = fetch_pewpiece_from_fxtwitter_api(max_pages=3)
-        print(f"[ONEPIECE FACT] FxTwitter API returned {len(items)} Pewpiece post(s)", flush=True)
-    except Exception as api_error:
-        print(f"[ONEPIECE FACT] FxTwitter API unavailable: {api_error}; trying RSS alternatives", flush=True)
-        # فید FxEmbed رسمی؛ از دامنه جایگزین همان پروژه هم استفاده می‌کنیم.
-        for feed_url in (
-            "https://fxtwitter.com/pewpiece/feed.xml?count=100&with_replies=0",
-            "https://fixupx.com/pewpiece/feed.xml?count=100&with_replies=0",
-        ):
-            try:
-                items = fetch_news_from_feed(feed_url) or []
-                if items:
-                    print(f"[ONEPIECE FACT] FxEmbed RSS returned {len(items)} Pewpiece post(s)", flush=True)
-                    break
-            except Exception as feed_error:
-                print(f"[ONEPIECE FACT] FxEmbed RSS failed: {feed_error}", flush=True)
-        if not items:
-            # Public Nitter-compatible instances are independent of FxEmbed/RSSHub.
-            # Their availability can change, so try each one and continue on failure.
-            print("[ONEPIECE FACT] FxEmbed unavailable/empty; trying Nitter mirrors", flush=True)
-            nitter_feeds = (
-                "https://nitter.mie.foundation/pewpiece/rss",
-                "https://nitter.netbub.com/pewpiece/rss",
+        if video.get("thumbnail"):
+            bot.send_photo(
+                TELEGRAM_CHANNEL,
+                photo=video["thumbnail"],
+                caption=caption,
+                parse_mode="HTML"
             )
-            for feed_url in nitter_feeds:
-                try:
-                    mirror_items = fetch_news_from_feed(feed_url) or []
-                    # Reject HTML challenge/error pages parsed as empty or malformed feeds.
-                    mirror_items = [x for x in mirror_items if x.get("link") and x.get("description")]
-                    if mirror_items:
-                        items = mirror_items
-                        print(f"[ONEPIECE FACT] Nitter mirror returned {len(items)} Pewpiece post(s): {feed_url}", flush=True)
-                        break
-                except Exception as mirror_error:
-                    print(f"[ONEPIECE FACT] Nitter mirror failed ({feed_url}): {mirror_error}", flush=True)
-
-        if not items:
-            print("[ONEPIECE FACT] Nitter mirrors unavailable/empty; trying RSSHub fallback", flush=True)
-            items = fetch_source_news(
-                {"account": "pewpiece"},
-                route_params="count=100&includeReplies=0&includeRts=0",
-            ) or []
-    print(f"[ONEPIECE FACT] fetched {len(items)} Pewpiece post(s) for random-date selection", flush=True)
-    candidates_by_date = {}
-    for item in items:
-        if (not item.get("link") or not item.get("description")
-                or db_is_seen_or_pending(source["key"], item["link"])):
-            continue
-        published = parse_feed_date(item.get("published"))
-        if not published:
-            continue
-        # تاریخ بر اساس منطقه زمانی کانال (تهران) انتخاب می‌شود.
-        date_key = published.astimezone(ZoneInfo(TIMEZONE)).date().isoformat()
-        candidates_by_date.setdefault(date_key, []).append(item)
-    if not candidates_by_date:
-        print("[ONEPIECE FACT] no unseen dated Pewpiece posts available in the fetched feed", flush=True)
-        return 0
-
-    selected_date = random.choice(list(candidates_by_date.keys()))
-    candidates = candidates_by_date[selected_date]
-    random.shuffle(candidates)
-    print(f"[ONEPIECE FACT] randomly selected date: {selected_date} ({len(candidates)} unseen post(s))", flush=True)
-    review_chat = str(review_chat_id or REVIEW_CHAT_ID or next(iter(ADMIN_USER_IDS), ""))
-    if not review_chat:
-        raise RuntimeError("برای دریافت فکت بازبینی، REVIEW_CHAT_ID یا ADMIN_USER_IDS باید تنظیم باشد.")
-
-    last_error = None
-    for item in candidates:
-        row_id = db_claim_news(source, item, review_chat)
-        if row_id is None:
-            continue
-        try:
-            translated = translate_onepiece_fact(item, provider=provider)
-            if translated is None:
-                db_set_pending_status(row_id, "rejected")
-                db_add_seen(source["key"], item)
-                last_error = "پست تصادفی انتخاب‌شده فکت قابل‌تأییدی نداشت."
-                continue
-            if not db_complete_claim(row_id, translated["title"], translated["summary"]):
-                raise RuntimeError("رزرو فکت پیش از تکمیل از دست رفت.")
-            review_text = review_message_text(source, item, translated["title"], translated["summary"])
-            keyboard = {"inline_keyboard": [
-                [{"text": "✅ تأیید و انتشار", "callback_data": f"approve_news:{row_id}"},
-                 {"text": "❌ رد فکت", "callback_data": f"reject_news:{row_id}"}],
-                [{"text": "✏️ اصلاح متن", "callback_data": f"edit_news:{row_id}"}],
-                [{"text": "🏠 صفحه اصلی", "callback_data": "home"}],
-            ]}
-            sent = tg("sendMessage", chat_id=review_chat, text=review_text,
-                      parse_mode="HTML", reply_markup=keyboard,
-                      link_preview_options={"is_disabled": True})
-            if not sent or not sent.get("ok"):
-                db_set_pending_status(row_id, "review_error")
-                raise RuntimeError("ارسال فکت برای بازبینی ناموفق بود.")
-            with db_connect() as conn:
-                with conn.cursor() as cur:
-                    cur.execute("UPDATE news_pending SET review_chat_id=%s, review_message_id=%s WHERE id=%s",
-                                (str(review_chat), sent["result"]["message_id"], row_id))
-                conn.commit()
-            print(f"[ONEPIECE FACT] selected post from {selected_date}: {item['link']}", flush=True)
-            return 1
-        except AIQuotaError:
-            db_set_pending_status(row_id, "failed")
-            raise
-        except Exception:
-            try:
-                db_set_pending_status(row_id, "failed")
-            except Exception:
-                pass
-            raise
-    if last_error:
-        print(f"[ONEPIECE FACT] {last_error}", flush=True)
-    return 0
-
-
-def build_forwarded_telegram_item(message, sender_id):
-    """Extract caption and every supported Telegram photo/video/GIF media item."""
-    text = (message.get("caption") or message.get("text") or "").strip()
-    if not text:
-        raise ValueError("پیام فورواردشده متن یا کپشن ندارد؛ لطفاً پیام دارای کپشن یا متن را فوروارد کن.")
-
-    media_items = list(message.get("_album_media_items") or [])
-    if not media_items:
-        if message.get("photo"):
-            media_items.append({"type": "photo", "sizes": message["photo"]})
-        elif message.get("video"):
-            media_items.append({"type": "video", "file": message["video"]})
-        elif message.get("animation"):
-            media_items.append({"type": "animation", "file": message["animation"]})
-        elif message.get("document") and str(message["document"].get("mime_type", "")).startswith("video/"):
-            media_items.append({"type": "animation", "file": message["document"]})
-
-    normalized_media = []
-    unique_media_ids = []
-    for media in media_items:
-        media_type = media.get("type")
-        if media_type == "photo":
-            sizes = media.get("sizes") or []
-            if not sizes:
-                continue
-            best = max(sizes, key=lambda x: int(x.get("file_size", 0)))
         else:
-            best = media.get("file") or {}
-        file_id = best.get("file_id")
-        if not file_id or file_id in unique_media_ids:
-            continue
-        unique_media_ids.append(file_id)
-        normalized_media.append({"type": media_type, "file_id": file_id})
-    if not normalized_media:
-        raise ValueError("این پیام عکس، ویدیو یا GIF قابل‌قبولی ندارد. لطفاً رسانه را همراه کپشن فوروارد کن.")
-
-    origin = message.get("forward_origin") or {}
-    origin_chat = {}
-    origin_message_id = None
-    if origin.get("type") == "channel":
-        origin_chat = origin.get("chat") or {}
-        origin_message_id = origin.get("message_id")
-    elif origin.get("type") == "chat":
-        origin_chat = origin.get("sender_chat") or {}
-        origin_message_id = origin.get("message_id")
-    else:
-        # سازگاری با فیلدهای قدیمی Bot API
-        origin_chat = message.get("forward_from_chat") or {}
-        origin_message_id = message.get("forward_from_message_id")
-
-    username = (origin_chat.get("username") or "").strip()
-    chat_id = str(origin_chat.get("id", ""))
-    if username and origin_message_id:
-        permalink = f"https://t.me/{username}/{origin_message_id}"
-    elif chat_id.startswith("-100") and origin_message_id:
-        permalink = f"https://t.me/c/{chat_id[4:]}/{origin_message_id}"
-    else:
-        # لینک داخلی یکتا برای جلوگیری از پردازش دوباره پیام‌های بدون permalink عمومی
-        fingerprint = hashlib.sha256((text + "|" + "|".join(unique_media_ids) + "|" + str(origin_chat.get("title", ""))).encode("utf-8")).hexdigest()[:32]
-        permalink = f"forwarded://{fingerprint}"
-
-    first_line = next((line.strip() for line in text.splitlines() if line.strip()), "پیام منتخب تلگرام")
-    return {
-        "title": first_line[:300],
-        "description": text[:5000],
-        "link": permalink,
-        "published": datetime.now(timezone.utc).isoformat(),
-        "source": "Telegram Forward",
-        # Keep typed Telegram file_ids in the existing JSONB media column.
-        "image_urls": normalized_media,
-        "video_url": "",
-    }
-
-
-def process_forwarded_telegram(item, provider="gemini", review_chat_id=None):
-    source = _source_for_key("direct_telegram_forward")
-    review_chat = str(review_chat_id or REVIEW_CHAT_ID or next(iter(ADMIN_USER_IDS), ""))
-    if not review_chat:
-        raise RuntimeError("برای دریافت پست بازبینی، REVIEW_CHAT_ID یا ADMIN_USER_IDS تنظیم نشده است.")
-    row_id = db_claim_news(source, item, review_chat)
-    if row_id is None:
-        return 0
-    try:
-        translated = translate_source_item(source, item, provider=provider)
-        if translated is None:
-            db_set_pending_status(row_id, "rejected")
-            db_add_seen(source["key"], item)
-            return 0
-        if not db_complete_claim(row_id, translated["title"], translated["summary"]):
-            raise RuntimeError("رزرو پیام فورواردشده پیش از تکمیل از دست رفت.")
-        review_text = review_message_text(source, item, translated["title"], translated["summary"])
-        keyboard = {"inline_keyboard": [
-            [{"text": "✅ تأیید و انتشار", "callback_data": f"approve_news:{row_id}"},
-             {"text": "❌ رد خبر", "callback_data": f"reject_news:{row_id}"}],
-            [{"text": "✏️ اصلاح متن", "callback_data": f"edit_news:{row_id}"}],
-            [{"text": "🏠 صفحه اصلی", "callback_data": "home"}],
-        ]}
-        sent = tg("sendMessage", chat_id=review_chat, text=review_text,
-                  parse_mode="HTML", reply_markup=keyboard,
-                  link_preview_options={"is_disabled": True})
-        if not sent or not sent.get("ok"):
-            db_set_pending_status(row_id, "review_error")
-            raise RuntimeError("ارسال پیام بازبینی ناموفق بود.")
-        with db_connect() as conn:
-            with conn.cursor() as cur:
-                cur.execute("UPDATE news_pending SET review_chat_id=%s, review_message_id=%s WHERE id=%s",
-                            (str(review_chat), sent["result"]["message_id"], row_id))
-            conn.commit()
-        return 1
-    except Exception:
+            bot.send_message(
+                TELEGRAM_CHANNEL,
+                caption,
+                parse_mode="HTML",
+                disable_web_page_preview=False
+            )
+        print(f"[{datetime.now()}] ✅ ارسال شد: {video['title'][:60]}...", flush=True)
+        return True
+    except Exception as e:
+        print(f"[{datetime.now()}] ❌ خطا در ارسال: {e}", flush=True)
         try:
-            db_set_pending_status(row_id, "failed")
-        except Exception:
-            pass
-        raise
-
-def _source_for_key(source_key):
-    source = next((x for x in NEWS_SOURCES if x["key"] == source_key), None)
-    if source_key == "onepiece_fact":
-        return {"key": "onepiece_fact", "name": "فکت وان‌پیس", "account": "pewpiece",
-                "hashtags": "#ناکاما_ایران #فکت_وان_پیس #وان_پیس #OnePiece",
-                "heading": "🏴‍☠️ فکت وان‌پیس"}
-    if source_key == "direct_telegram_forward":
-        return {"key": source_key, "name": "پیام فورواردشده تلگرام", "account": "Telegram",
-                "hashtags": "#ناکاما_ایران #اخبار #سرگرمی",
-                "heading": "📨 پست منتخب ناکاماایران"}
-    if source is None and source_key.startswith("direct_"):
-        account = source_key[len("direct_"):]
-        source = {"key": source_key, "name": f"پست مستقیم از @{account}", "account": account,
-                  "hashtags": "#ناکاما_ایران #اخبار #انیمه #فیلم_و_سریال", "heading": "📰 پست منتخب ناکاماایران"}
-    return source
-
-
-def publish_pending_news(row_id, callback_query=None, corrected_body=None):
-    sender_id = str((callback_query or {}).get("from", {}).get("id", ""))
-    callback_id = (callback_query or {}).get("id")
-    if sender_id not in ADMIN_USER_IDS:
-        if callback_id:
-            tg("answerCallbackQuery", callback_query_id=callback_id, text="⛔ اجازه انتشار نداری.", show_alert=True)
-        return False
-    row = db_get_pending_full(row_id)
-    if not row:
-        if callback_id:
-            tg("answerCallbackQuery", callback_query_id=callback_id, text="این خبر پیدا نشد.", show_alert=True)
-        return False
-    _, source_key, post_url, title, body, image_urls, video_url, status, review_chat, review_message = row
-    if status != "pending":
-        if callback_id:
-            tg("answerCallbackQuery", callback_query_id=callback_id, text="این خبر قبلاً بررسی شده است.", show_alert=True)
-        return False
-    if corrected_body is not None:
-        body = corrected_body.strip()
-        if not body or not db_update_pending_body(row_id, body):
-            if callback_id:
-                tg("answerCallbackQuery", callback_query_id=callback_id, text="متن اصلاح‌شده خالی یا نامعتبر است.", show_alert=True)
+            bot.send_message(
+                TELEGRAM_CHANNEL,
+                caption,
+                parse_mode="HTML",
+                disable_web_page_preview=False
+            )
+            print(f"[{datetime.now()}] ✅ به صورت متن ارسال شد.", flush=True)
+            return True
+        except Exception as e2:
+            print(f"[{datetime.now()}] ❌ خطای کامل: {e2}", flush=True)
             return False
 
-    source = _source_for_key(source_key)
-    if source is None:
-        db_set_pending_status(row_id, "error")
-        return False
-    db_set_pending_status(row_id, "publishing")
-    caption = (
-        f"╭━━━━━━━━━━━━━━━━━━╮\n"
-        f"   {source['heading']}\n"
-        f"╰━━━━━━━━━━━━━━━━━━╯\n\n"
-        f"✦ <b>{e(title)}</b>\n\n"
-        f"{e(body)}\n\n"
-        f"━━━━━━━━━━━━━━━━━━"
-    )
-    followup = footer(source["hashtags"])
-    if source_key == "direct_telegram_forward" and image_urls and isinstance(image_urls[0], dict):
-        result = send_forwarded_telegram_media(
-            image_urls, caption, caption + "\n\n" + followup, followup
-        )
-    else:
-        result = send_news_with_images(
-            caption, image_urls or [], caption + "\n\n" + followup, followup,
-            video_url=video_url or "",
-        )
-    if result and result.get("ok"):
-        db_set_pending_status(row_id, "published")
-        db_add_seen(source_key, {"link": post_url, "published": None})
-        if callback_id:
-            tg("answerCallbackQuery", callback_query_id=callback_id, text="✅ منتشر شد.")
-        if review_chat and review_message:
-            tg("editMessageReplyMarkup", chat_id=review_chat, message_id=review_message, reply_markup={"inline_keyboard": []})
-            tg("sendMessage", chat_id=review_chat, text=f"✅ خبر شماره {row_id} با موفقیت در کانال منتشر شد.")
-        print(f"[PUBLISH] خبر {row_id} منتشر شد.", flush=True)
-        return True
-    db_set_pending_status(row_id, "pending")
-    if callback_id:
-        tg("answerCallbackQuery", callback_query_id=callback_id, text="❌ انتشار ناموفق بود؛ دوباره تلاش کن.", show_alert=True)
-    return False
 
+def bot_loop():
+    global bot_thread_alive, last_check_time
 
-def reject_pending_news(row_id, callback_query):
-    sender_id = str(callback_query.get("from", {}).get("id", ""))
-    if sender_id not in ADMIN_USER_IDS:
-        tg("answerCallbackQuery", callback_query_id=callback_query["id"], text="⛔ اجازه رد خبر نداری.", show_alert=True)
-        return
-    row = db_get_pending_full(row_id)
-    if not row or row[7] != "pending":
-        tg("answerCallbackQuery", callback_query_id=callback_query["id"], text="این خبر دیگر در انتظار بررسی نیست.", show_alert=True)
-        return
-    db_set_pending_status(row_id, "rejected")
-    tg("answerCallbackQuery", callback_query_id=callback_query["id"], text="خبر رد شد.")
-    msg = callback_query.get("message", {})
-    tg("editMessageReplyMarkup", chat_id=msg.get("chat", {}).get("id"), message_id=msg.get("message_id"), reply_markup={"inline_keyboard": []})
-    tg("sendMessage", chat_id=msg.get("chat", {}).get("id"), text=f"❌ خبر شماره {row_id} رد شد.", reply_markup=home_keyboard())
-
-
-def ai_choice_keyboard(source_key):
-    return {"inline_keyboard": [
-        [{"text": "✨ Gemini", "callback_data": f"ai:gemini:{source_key}"}],
-        [{"text": "⚡ SambaNova", "callback_data": f"ai:sambanova:{source_key}"}],
-        [{"text": "☁️ Cloudflare AI", "callback_data": f"ai:cloudflare:{source_key}"}],
-        [{"text": "🏠 صفحه اصلی", "callback_data": "home"}],
-    ]}
-
-
-def direct_ai_choice_keyboard():
-    return {"inline_keyboard": [
-        [{"text": "✨ Gemini (اصلی)", "callback_data": "direct_ai:gemini"}],
-        [{"text": "⚡ SambaNova", "callback_data": "direct_ai:sambanova"}],
-        [{"text": "☁️ Cloudflare AI", "callback_data": "direct_ai:cloudflare"}],
-        [{"text": "🏠 صفحه اصلی", "callback_data": "home"}],
-    ]}
-
-
-def show_ai_choice(chat_id, source, message=None):
-    text_value = f"🤖 <b>انتخاب هوش مصنوعی</b>\n\nبرای ساخت خبر {e(source['name'])} کدام مدل را استفاده کنیم؟"
-    if message:
-        tg("editMessageText", chat_id=chat_id, message_id=message.get("message_id"),
-           text=text_value, parse_mode="HTML", reply_markup=ai_choice_keyboard(source["key"]))
-    else:
-        tg("sendMessage", chat_id=chat_id, text=text_value, parse_mode="HTML",
-           reply_markup=ai_choice_keyboard(source["key"]))
-
-
-POLL_FEEDS = {
-    "crunchyroll": {"name": "Crunchyroll News", "url": "https://cr-news-api-service.prd.crunchyrollsvc.com/v1/en-US/rss"},
-    "ann": {"name": "Anime News Network", "url": "https://www.animenewsnetwork.com/news/rss.xml?ann-edition=w"},
-}
-
-
-def fetch_poll_article(source_key):
-    """آخرین مقاله مناسب را از RSS رسمی/منتشرشده منبع دریافت می‌کند."""
-    source = POLL_FEEDS[source_key]
-    response = requests.get(source["url"], headers={"User-Agent": "Mozilla/5.0 NakamaIranBot/1.0"}, timeout=(15, 35))
-    response.raise_for_status()
-    root = ET.fromstring(response.content)
-    items = root.findall(".//item")
-    if not items:
-        items = root.findall(".//{http://www.w3.org/2005/Atom}entry")
-    for item in items[:8]:
-        title = get_xml_text(item, ["title", "{http://www.w3.org/2005/Atom}title"])
-        link = get_xml_text(item, ["link"])
-        if not link:
-            link_el = item.find("{http://www.w3.org/2005/Atom}link")
-            link = link_el.attrib.get("href", "") if link_el is not None else ""
-        desc = get_xml_text(item, ["description", "{http://purl.org/rss/1.0/modules/content/}encoded", "{http://www.w3.org/2005/Atom}summary", "{http://www.w3.org/2005/Atom}content"])
-        desc = clean_html(desc)
-        if not title or not link:
-            continue
-        article_text = desc
-        # تلاش برای دریافت متن کامل مقاله؛ در صورت محدودیت، از خلاصه RSS استفاده می‌شود.
-        try:
-            page = requests.get(link, headers={"User-Agent": "Mozilla/5.0 (compatible; NakamaIranBot/1.0)"}, timeout=(12, 25))
-            if page.ok:
-                raw = page.text
-                raw = re.sub(r"(?is)<(script|style|nav|footer|header|aside)[^>]*>.*?</\1>", " ", raw)
-                blocks = re.findall(r"(?is)<(?:article|main)[^>]*>(.*?)</(?:article|main)>", raw)
-                if blocks:
-                    candidate = clean_html(" ".join(blocks))
-                    if len(candidate) > len(article_text):
-                        article_text = candidate
-        except Exception as ex:
-            print(f"[POLL ARTICLE FETCH] {link}: {ex}", flush=True)
-        if len(article_text) >= 80:
-            return {"title": clean_html(title)[:400], "text": article_text[:10000], "url": link, "source": source["name"]}
-    raise RuntimeError(f"{source['name']} فید معتبری دارد اما مقاله قابل‌استفاده‌ای پیدا نشد.")
-
-
-def generate_poll_question(article, provider="gemini"):
-    prompt = f"""از مقاله زیر یک سؤال چهارگزینه‌ای دقیق و جذاب برای مخاطبان فارسی‌زبان انیمه بساز.
-فقط از اطلاعاتی استفاده کن که صریحاً در مقاله آمده؛ اگر مقاله برای سؤال قابل‌اتکا کافی نیست، NO_VALID_QUESTION برگردان.
-سؤال باید مستقل و قابل‌فهم باشد. چهار گزینه کوتاه و متمایز باشند و فقط یک پاسخ درست داشته باشند.
-پاسخ درست را با correct_option به‌صورت عدد صفر تا سه مشخص کن. explanation یک توضیح کوتاه درباره دلیل پاسخ درست باشد.
-عنوان مقاله: {article['title']}
-متن مقاله: {article['text']}
-خروجی فقط JSON معتبر:
-{{"question":"...؟","options":["...","...","...","..."],"correct_option":0,"explanation":"..."}}"""
-    if provider == "gemini":
-        if not GEMINI_KEY:
-            raise RuntimeError("GEMINI_KEY تنظیم نشده است.")
-        raw = gemini_request({"contents": [{"parts": [{"text": prompt}]}], "generationConfig": {"temperature": 0.2, "maxOutputTokens": 1024, "responseMimeType": "application/json"}})
-    elif provider == "sambanova":
-        raw = sambanova_request(prompt)
-    elif provider == "cloudflare":
-        raw = cloudflare_request(prompt)
-    else:
-        raise ValueError("موتور هوش مصنوعی نامعتبر است.")
-    if "NO_VALID_QUESTION" in raw:
-        raise RuntimeError("مقاله انتخاب‌شده اطلاعات کافی برای ساخت سؤال دقیق نداشت.")
-    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip(), flags=re.I)
-    data = json.loads(cleaned)
-    question = str(data.get("question", "")).strip()
-    options = data.get("options")
-    correct = data.get("correct_option")
-    if not question or not isinstance(options, list) or len(options) != 4 or not all(isinstance(x, str) and x.strip() for x in options) or correct not in range(4):
-        raise RuntimeError("ساختار سؤال تولیدشده معتبر نبود؛ دوباره امتحان کن.")
-    return {"question": question[:300], "options": [x.strip()[:100] for x in options], "correct_option": correct, "explanation": str(data.get("explanation", ""))[:200], "article": article}
-
-
-def poll_source_keyboard():
-    return {"inline_keyboard": [
-        [{"text": "📰 Crunchyroll News", "callback_data": "pollsource:crunchyroll"}],
-        [{"text": "📰 Anime News Network", "callback_data": "pollsource:ann"}],
-        [{"text": "🏠 صفحه اصلی", "callback_data": "home"}],
-    ]}
-
-
-def poll_ai_keyboard(source_key):
-    return {"inline_keyboard": [
-        [{"text": "✨ Gemini (اصلی)", "callback_data": f"pollai:gemini:{source_key}"}],
-        [{"text": "⚡ SambaNova", "callback_data": f"pollai:sambanova:{source_key}"}],
-        [{"text": "☁️ Cloudflare AI", "callback_data": f"pollai:cloudflare:{source_key}"}],
-        [{"text": "🏠 صفحه اصلی", "callback_data": "home"}],
-    ]}
-
-
-def build_poll_preview(poll):
-    labels = ["A", "B", "C", "D"]
-    lines = ["📊 <b>پیش‌نمایش نظرسنجی ناکاما ایران</b>", "━━━━━━━━━━━━━━", "", f"❓ <b>{e(poll['question'])}</b>", ""]
-    lines += [f"{labels[i]}) {e(option)}" for i, option in enumerate(poll["options"])]
-    lines += ["", f"✅ پاسخ صحیح: گزینه {labels[poll['correct_option']]}"]
-    if poll.get("explanation"):
-        lines += [f"💡 توضیح: {e(poll['explanation'])}"]
-    lines += ["", f"📚 منبع: {e(poll['article']['source'])}", f"🔗 {e(poll['article']['url'])}", "", "با تأیید تو به‌صورت Quiz Poll در کانال منتشر می‌شود."]
-    return "\n".join(lines)
-
-
-def publish_quiz_poll(poll):
-    result = tg("sendPoll", chat_id=CHANNEL, question=poll["question"], options=poll["options"], type="quiz", correct_option_id=poll["correct_option"], explanation=poll.get("explanation", "")[:200], is_anonymous=True)
-    return bool(result and result.get("ok"))
-
-
-def forwarded_ai_choice_keyboard():
-    return {"inline_keyboard": [
-        [{"text": "✨ Gemini (اصلی)", "callback_data": "forward_ai:gemini"}],
-        [{"text": "⚡ SambaNova", "callback_data": "forward_ai:sambanova"}],
-        [{"text": "☁️ Cloudflare AI", "callback_data": "forward_ai:cloudflare"}],
-        [{"text": "🏠 صفحه اصلی", "callback_data": "home"}],
-    ]}
-
-
-def home_keyboard():
-    return {"inline_keyboard": [
-        [{"text": "🏴‍☠️ اخبار وان‌پیس", "callback_data": "source:onepiece"}],
-        [{"text": "🎌 اخبار انیمه", "callback_data": "source:anime"}],
-        [{"text": "🎬 اخبار هالیوود", "callback_data": "source:hollywood"}],
-        [{"text": "🏴‍☠️ ساخت فکت تصادفی وان‌پیس", "callback_data": "onepiece_fact"}],
-        [{"text": "🔗 پست با لینک منتخب", "callback_data": "direct_link"}],
-        [{"text": "📨 فوروارد پیام تلگرام", "callback_data": "forward_telegram"}],
-        [{"text": "📊 ساخت نظرسنجی انیمه", "callback_data": "make_poll"}],
-        [{"text": "📋 پست‌های منتشرنشده امروز", "callback_data": "today_pending"}],
-    ]}
-
-
-def show_home(chat_id, message=None):
-    text_value = "🏴‍☠️ <b>پنل مدیریت ناکاما ایران</b>\n\nیکی از بخش‌های زیر را انتخاب کن:"
-    if message:
-        tg("editMessageText", chat_id=chat_id, message_id=message.get("message_id"),
-           text=text_value, parse_mode="HTML", reply_markup=home_keyboard())
-    else:
-        tg("sendMessage", chat_id=chat_id, text=text_value, parse_mode="HTML", reply_markup=home_keyboard())
-
-
-def show_today_pending(chat_id):
-    tg("sendMessage", chat_id=chat_id, text=channels_status_text(), reply_markup={
-        "inline_keyboard": [[{"text": "🏠 صفحه اصلی", "callback_data": "home"}]]
-    }, disable_web_page_preview=True)
-
-
-def handle_telegram_updates():
-    """پنل شیشه‌ای، دریافت فرمان‌ها و مدیریت خبرهای در انتظار."""
-    offset = int(db_get_state("telegram_update_offset", "0"))
-    command_sources = {f"/{x['key']}": x for x in NEWS_SOURCES}
     while True:
         try:
-            response = requests.get(
-                f"{API}/getUpdates",
-                params={"offset": offset, "timeout": 20, "allowed_updates": json.dumps(["message", "callback_query"])},
-                timeout=30,
-            )
-            data = response.json()
-            if not data.get("ok"):
-                time.sleep(5)
+            bot_thread_alive = True
+            print("=" * 60, flush=True)
+            print(f"[{datetime.now()}] 🚀 حلقه ربات شروع شد", flush=True)
+            print(f"کانال مقصد: {TELEGRAM_CHANNEL}", flush=True)
+            print("=" * 60, flush=True)
+
+            print("در حال تست اتصال به تلگرام...", flush=True)
+            try:
+                me = bot.get_me()
+                print(f"✅ ربات متصل شد: @{me.username}", flush=True)
+            except Exception as e:
+                print(f"❌ خطا در اتصال به تلگرام: {e}", flush=True)
+                time.sleep(30)
                 continue
-            # Merge Telegram photo/video albums into one synthetic message.
-            raw_updates = data.get("result", [])
-            album_groups = {}
-            for candidate in raw_updates:
-                candidate_message = candidate.get("message") or {}
-                group_id = candidate_message.get("media_group_id")
-                if group_id and (candidate_message.get("photo") or candidate_message.get("video")):
-                    group_key = (str(candidate_message.get("chat", {}).get("id", "")),
-                                 str(candidate_message.get("from", {}).get("id", "")), str(group_id))
-                    album_groups.setdefault(group_key, []).append(candidate)
-            consumed_album_updates = set()
-            normalized_updates = []
-            for candidate in raw_updates:
-                candidate_message = candidate.get("message") or {}
-                group_id = candidate_message.get("media_group_id")
-                if not group_id or not (candidate_message.get("photo") or candidate_message.get("video")):
-                    normalized_updates.append(candidate)
-                    continue
-                group_key = (str(candidate_message.get("chat", {}).get("id", "")),
-                             str(candidate_message.get("from", {}).get("id", "")), str(group_id))
-                if group_key in consumed_album_updates:
-                    continue
-                consumed_album_updates.add(group_key)
-                album_updates = album_groups.get(group_key, [candidate])
-                merged = dict(candidate_message)
-                album_media = []
-                for album_update in album_updates:
-                    album_message = album_update.get("message", {})
-                    if album_message.get("photo"):
-                        album_media.append({"type": "photo", "sizes": album_message["photo"]})
-                    elif album_message.get("video"):
-                        album_media.append({"type": "video", "file": album_message["video"]})
-                    if not (merged.get("caption") or merged.get("text")):
-                        album_caption = album_message.get("caption") or album_message.get("text")
-                        if album_caption:
-                            merged["caption"] = album_caption
-                merged["_album_media_items"] = album_media
-                combined_update = dict(candidate)
-                combined_update["message"] = merged
-                normalized_updates.append(combined_update)
 
-            for update in normalized_updates:
-                offset = update["update_id"] + 1
-                db_set_state("telegram_update_offset", offset)
-                callback_query = update.get("callback_query")
-                if callback_query:
-                    data_value = callback_query.get("data", "")
-                    sender_id = str(callback_query.get("from", {}).get("id", ""))
-                    msg = callback_query.get("message", {})
-                    chat_id = str(msg.get("chat", {}).get("id", ""))
-                    if sender_id not in ADMIN_USER_IDS:
-                        tg("answerCallbackQuery", callback_query_id=callback_query["id"], text="⛔ دسترسی غیرمجاز.", show_alert=True)
-                        continue
-                    if data_value == "home":
-                        db_set_state(f"edit_pending_{sender_id}", "")
-                        db_set_state(f"direct_link_wait_{sender_id}", "")
-                        db_set_state(f"direct_link_value_{sender_id}", "")
-                        db_set_state(f"forward_telegram_wait_{sender_id}", "")
-                        db_set_state(f"forward_telegram_payload_{sender_id}", "")
-                        tg("answerCallbackQuery", callback_query_id=callback_query["id"])
-                        show_home(chat_id, msg)
-                    elif data_value == "make_poll":
-                        tg("answerCallbackQuery", callback_query_id=callback_query["id"])
-                        tg("sendMessage", chat_id=chat_id, text="📚 منبع مقاله برای ساخت سؤال را انتخاب کن:", reply_markup=poll_source_keyboard())
-                    elif data_value.startswith("pollsource:"):
-                        source_key = data_value.split(":", 1)[1]
-                        if source_key not in POLL_FEEDS:
-                            tg("answerCallbackQuery", callback_query_id=callback_query["id"], text="منبع نامعتبر است.", show_alert=True)
-                        else:
-                            tg("answerCallbackQuery", callback_query_id=callback_query["id"])
-                            tg("sendMessage", chat_id=chat_id, text=f"🤖 مقاله از {POLL_FEEDS[source_key]['name']} دریافت می‌شود. هوش مصنوعی را انتخاب کن:", reply_markup=poll_ai_keyboard(source_key))
-                    elif data_value.startswith("pollai:"):
-                        parts = data_value.split(":", 2)
-                        if len(parts) != 3 or parts[1] not in ("gemini", "sambanova", "cloudflare") or parts[2] not in POLL_FEEDS:
-                            tg("answerCallbackQuery", callback_query_id=callback_query["id"], text="انتخاب نامعتبر است.", show_alert=True)
-                        else:
-                            provider, source_key = parts[1], parts[2]
-                            tg("answerCallbackQuery", callback_query_id=callback_query["id"], text="در حال ساخت سؤال...")
-                            try:
-                                article = fetch_poll_article(source_key)
-                                poll = generate_poll_question(article, provider)
-                                db_set_state(f"pending_poll_{sender_id}", json.dumps(poll, ensure_ascii=False))
-                                keyboard = {"inline_keyboard": [
-                                    [{"text": "✅ تأیید و انتشار نظرسنجی", "callback_data": "pollapprove"}],
-                                    [{"text": "❌ رد سؤال", "callback_data": "pollreject"}],
-                                    [{"text": "🏠 صفحه اصلی", "callback_data": "home"}],
-                                ]}
-                                tg("sendMessage", chat_id=chat_id, text=build_poll_preview(poll), parse_mode="HTML", reply_markup=keyboard, disable_web_page_preview=True)
-                            except Exception as ex:
-                                print(f"[POLL GENERATION ERROR] {source_key}/{provider}: {ex}", flush=True)
-                                tg("sendMessage", chat_id=chat_id, text=f"❌ ساخت نظرسنجی ناموفق بود: {str(ex)[:250]}", reply_markup=home_keyboard())
-                    elif data_value in ("pollapprove", "pollreject"):
-                        raw_poll = db_get_state(f"pending_poll_{sender_id}", "")
-                        if not raw_poll:
-                            tg("answerCallbackQuery", callback_query_id=callback_query["id"], text="نظرسنجی در انتظار بررسی پیدا نشد.", show_alert=True)
-                        elif data_value == "pollreject":
-                            db_set_state(f"pending_poll_{sender_id}", "")
-                            tg("answerCallbackQuery", callback_query_id=callback_query["id"], text="سؤال رد شد.")
-                            tg("editMessageReplyMarkup", chat_id=chat_id, message_id=msg.get("message_id"), reply_markup={"inline_keyboard": []})
-                        else:
-                            try:
-                                poll = json.loads(raw_poll)
-                                if publish_quiz_poll(poll):
-                                    db_set_state(f"pending_poll_{sender_id}", "")
-                                    tg("answerCallbackQuery", callback_query_id=callback_query["id"], text="✅ نظرسنجی منتشر شد.")
-                                    tg("editMessageReplyMarkup", chat_id=chat_id, message_id=msg.get("message_id"), reply_markup={"inline_keyboard": []})
-                                    tg("sendMessage", chat_id=chat_id, text="✅ نظرسنجی در کانال منتشر شد.", reply_markup=home_keyboard())
-                                else:
-                                    tg("answerCallbackQuery", callback_query_id=callback_query["id"], text="انتشار ناموفق بود؛ دوباره تلاش کن.", show_alert=True)
-                            except Exception as ex:
-                                tg("answerCallbackQuery", callback_query_id=callback_query["id"], text=f"خطا: {str(ex)[:150]}", show_alert=True)
-                    elif data_value == "today_pending":
-                        tg("answerCallbackQuery", callback_query_id=callback_query["id"])
-                        show_today_pending(chat_id)
-                    elif data_value == "onepiece_fact":
-                        tg("answerCallbackQuery", callback_query_id=callback_query["id"], text="در حال انتخاب تصادفی یک پست برای ساخت فکت...")
-                        try:
-                            tg("sendMessage", chat_id=chat_id, text="🏴‍☠️ برای ساخت فکت تصادفی از پست‌های در دسترس @pewpiece آماده‌ام...")
-                            # انتخاب موتور پیش از پردازش؛ مثل سایر مسیرها
-                            tg("sendMessage", chat_id=chat_id, text="🤖 موتور هوش مصنوعی را انتخاب کن:",
-                               reply_markup={"inline_keyboard": [
-                                   [{"text": "✨ Gemini (اصلی)", "callback_data": "fact_ai:gemini"}],
-                                   [{"text": "⚡ SambaNova", "callback_data": "fact_ai:sambanova"}],
-                                   [{"text": "☁️ Cloudflare AI", "callback_data": "fact_ai:cloudflare"}],
-                                   [{"text": "🏠 صفحه اصلی", "callback_data": "home"}],
-                               ]})
-                        except Exception as ex:
-                            tg("sendMessage", chat_id=chat_id, text=f"❌ خطا: {str(ex)[:200]}", reply_markup=home_keyboard())
-                    elif data_value.startswith("fact_ai:"):
-                        provider = data_value.split(":", 1)[1]
-                        if provider not in ("gemini", "sambanova", "cloudflare"):
-                            tg("answerCallbackQuery", callback_query_id=callback_query["id"], text="موتور نامعتبر است.", show_alert=True)
-                        else:
-                            tg("answerCallbackQuery", callback_query_id=callback_query["id"], text=f"در حال ساخت فکت با {provider}...")
-                            try:
-                                count = process_onepiece_fact(provider=provider, review_chat_id=chat_id)
-                                tg("sendMessage", chat_id=chat_id,
-                                   text="📝 فکت برای بازبینی آماده شد." if count else "ℹ️ فکت تازه و قابل‌تأییدی پیدا نشد؛ دوباره بعداً امتحان کن.",
-                                   reply_markup=home_keyboard())
-                            except Exception as ex:
-                                print(f"[ONEPIECE FACT ERROR] {provider}: {ex}", flush=True)
-                                tg("sendMessage", chat_id=chat_id, text=f"❌ ساخت فکت ناموفق بود: {str(ex)[:250]}", reply_markup=home_keyboard())
-                    elif data_value == "forward_telegram":
-                        db_set_state(f"forward_telegram_wait_{sender_id}", "1")
-                        db_set_state(f"forward_telegram_payload_{sender_id}", "")
-                        tg("answerCallbackQuery", callback_query_id=callback_query["id"])
-                        tg("sendMessage", chat_id=chat_id,
-                           text="📨 حالا خودِ پیام تلگرام را با گزینه Forward برای ربات بفرست؛ نه لینک پیام.\n\nپیام می‌تواند عکس، ویدیو یا GIF (حتی آلبوم چندرسانه‌ای) همراه متن یا کپشن داشته باشد. رسانه‌های اصلی حفظ می‌شوند و متن برای ساخت پست آماده می‌شود.",
-                           reply_markup={"inline_keyboard": [[{"text": "🏠 صفحه اصلی", "callback_data": "home"}]]})
-                    elif data_value.startswith("forward_ai:"):
-                        provider = data_value.split(":", 1)[1]
-                        raw_item = db_get_state(f"forward_telegram_payload_{sender_id}", "")
-                        if provider not in ("gemini", "sambanova", "cloudflare") or not raw_item:
-                            tg("answerCallbackQuery", callback_query_id=callback_query["id"], text="پیام فورواردشده پیدا نشد؛ دوباره از پنل شروع کن.", show_alert=True)
-                        else:
-                            tg("answerCallbackQuery", callback_query_id=callback_query["id"], text=f"در حال پردازش با {provider}...")
-                            db_set_state(f"forward_telegram_payload_{sender_id}", "")
-                            try:
-                                count = process_forwarded_telegram(json.loads(raw_item), provider=provider, review_chat_id=chat_id)
-                                tg("sendMessage", chat_id=chat_id,
-                                   text="📝 پست همراه عکس برای بازبینی آماده شد." if count else "ℹ️ این پیام قبلاً پردازش شده یا متن قابل‌استفاده‌ای نداشت.",
-                                   reply_markup=home_keyboard())
-                            except Exception as ex:
-                                print(f"[FORWARDED TELEGRAM ERROR] {provider}: {ex}", flush=True)
-                                tg("sendMessage", chat_id=chat_id, text=f"❌ پردازش پیام ناموفق بود: {str(ex)[:250]}", reply_markup=home_keyboard())
-                    elif data_value == "direct_link":
-                        db_set_state(f"direct_link_wait_{sender_id}", "1")
-                        tg("answerCallbackQuery", callback_query_id=callback_query["id"])
-                        tg("sendMessage", chat_id=chat_id,
-                           text="🔗 لینک یک پست عمومی از X (Twitter)، Instagram یا YouTube را بفرست.\nبرای پیام‌های تلگرام از دکمه جداگانه «فوروارد پیام تلگرام» استفاده کن.",
-                           reply_markup={"inline_keyboard": [[{"text": "🏠 صفحه اصلی", "callback_data": "home"}]]})
-                    elif data_value.startswith("direct_ai:"):
-                        provider = data_value.split(":", 1)[1]
-                        if provider not in ("gemini", "sambanova", "cloudflare"):
-                            tg("answerCallbackQuery", callback_query_id=callback_query["id"], text="موتور نامعتبر است.", show_alert=True)
-                        else:
-                            saved_link = db_get_state(f"direct_link_value_{sender_id}", "")
-                            tg("answerCallbackQuery", callback_query_id=callback_query["id"], text=f"در حال پردازش با {provider}...")
-                            if not saved_link:
-                                tg("sendMessage", chat_id=chat_id, text="لینک ذخیره‌شده پیدا نشد؛ دوباره از صفحه اصلی شروع کن.", reply_markup=home_keyboard())
-                            else:
-                                db_set_state(f"direct_link_value_{sender_id}", "")
-                                try:
-                                    count = process_direct_post(saved_link, provider=provider, review_chat_id=chat_id)
-                                    result_text = "📝 پست برای بازبینی آماده شد." if count else "ℹ️ این لینک قبلاً پردازش شده یا خبر قابل‌تأییدی نداشت."
-                                    tg("sendMessage", chat_id=chat_id, text=result_text, reply_markup=home_keyboard())
-                                except Exception as ex:
-                                    print(f"[DIRECT LINK ERROR] {ex}", flush=True)
-                                    tg("sendMessage", chat_id=chat_id, text=f"❌ پردازش لینک ناموفق بود: {str(ex)[:250]}", reply_markup=home_keyboard())
-                    elif data_value.startswith("source:"):
-                        key = data_value.split(":", 1)[1]
-                        source = next((x for x in NEWS_SOURCES if x["key"] == key), None)
-                        tg("answerCallbackQuery", callback_query_id=callback_query["id"])
-                        if source:
-                            show_ai_choice(chat_id, source, msg)
-                    elif data_value.startswith("ai:"):
-                        parts = data_value.split(":", 2)
-                        if len(parts) == 3 and parts[1] in ("gemini", "sambanova", "cloudflare"):
-                            provider, key = parts[1], parts[2]
-                            source = next((x for x in NEWS_SOURCES if x["key"] == key), None)
-                            tg("answerCallbackQuery", callback_query_id=callback_query["id"], text=f"در حال اجرا با {provider}...")
-                            if source:
-                                tg("sendMessage", chat_id=chat_id, text=f"🔎 بررسی {source['name']} با {provider} شروع شد...", reply_markup={"inline_keyboard": [[{"text": "🏠 صفحه اصلی", "callback_data": "home"}]]})
-                                try:
-                                    count = process_source(source, provider=provider, review_chat_id=chat_id)
-                                    result_text = "📝 یک پست برای بازبینی آماده شد." if count else "ℹ️ پست واجد شرایطی پیدا نشد یا پردازش هوش مصنوعی متوقف شد."
-                                    tg("sendMessage", chat_id=chat_id, text=result_text, reply_markup=home_keyboard())
-                                except Exception as ex:
-                                    print(f"[SOURCE ERROR] {key}/{provider}: {ex}", flush=True)
-                                    tg("sendMessage", chat_id=chat_id, text=f"❌ اجرای {provider} ناموفق بود: {str(ex)[:250]}", reply_markup=home_keyboard())
-                    else:
-                        match = re.fullmatch(r"(approve_news|reject_news|edit_news):(\d+)", data_value)
-                        if match:
-                            action, row_text = match.groups()
-                            row_id = int(row_text)
-                            if action == "approve_news":
-                                publish_pending_news(row_id, callback_query)
-                            elif action == "reject_news":
-                                reject_pending_news(row_id, callback_query)
-                            else:
-                                row = db_get_pending_full(row_id)
-                                if row and row[7] == "pending":
-                                    db_set_state(f"edit_pending_{sender_id}", str(row_id))
-                                    tg("answerCallbackQuery", callback_query_id=callback_query["id"], text="متن جدید را ارسال کن.")
-                                    tg("sendMessage", chat_id=chat_id,
-                                       text=f"✏️ متن کامل جایگزین خبر #{row_id} را در یک پیام بفرست. پس از دریافت، همان لحظه با رسانه اصلی منتشر می‌شود.",
-                                       reply_markup={"inline_keyboard": [[{"text": "🏠 صفحه اصلی", "callback_data": "home"}]]})
-                                else:
-                                    tg("answerCallbackQuery", callback_query_id=callback_query["id"], text="این خبر دیگر در انتظار بررسی نیست.", show_alert=True)
-                    continue
+            seen = load_seen()
+            print(f"تعداد ویدیوهای ذخیره‌شده: {len(seen)}", flush=True)
 
-                message = update.get("message")
-                if not message:
-                    continue
-                chat = message.get("chat", {})
-                chat_id = str(chat.get("id", ""))
-                sender_id = str(message.get("from", {}).get("id", ""))
-                text_value = (message.get("text") or "").strip()
-                if chat.get("type") != "private" or sender_id not in ADMIN_USER_IDS:
-                    continue
+            if len(seen) == 0:
+                print("⚠️ لیست seen خالی است. ویدیوهای فعلی را فقط علامت می‌زنم...", flush=True)
+                current_ids = get_current_video_ids()
+                seen.update(current_ids)
+                save_seen(seen)
+                print(f"✅ {len(current_ids)} ویدیوی فعلی ذخیره شد.", flush=True)
+            else:
+                print("در حال چک اولیه برای ویدیوهای جدید...", flush=True)
+                new_videos = check_new_videos(seen)
+                if new_videos:
+                    print(f"در چک اولیه {len(new_videos)} ویدیوی جدید پیدا شد.", flush=True)
+                    for video in reversed(new_videos):
+                        if send_to_telegram(video):
+                            seen.add(video["id"])
+                            save_seen(seen)
+                        time.sleep(3)
+                else:
+                    print("ویدیوی جدیدی برای ارسال وجود ندارد.", flush=True)
 
-                if text_value.startswith("/start"):
-                    db_set_state(f"direct_link_wait_{sender_id}", "")
-                    db_set_state(f"direct_link_value_{sender_id}", "")
-                    db_set_state(f"forward_telegram_wait_{sender_id}", "")
-                    db_set_state(f"forward_telegram_payload_{sender_id}", "")
-                    show_home(chat_id)
-                    continue
+            print("ورود به حلقه اصلی چک کردن...", flush=True)
+            while True:
+                time.sleep(CHECK_INTERVAL)
+                last_check_time = str(datetime.now())
+                print(f"\n[{datetime.now()}] در حال چک کردن ویدیوهای جدید...", flush=True)
+                new_videos = check_new_videos(seen)
+                if new_videos:
+                    print(f"🎯 {len(new_videos)} ویدیوی جدید پیدا شد!", flush=True)
+                    for video in reversed(new_videos):
+                        if send_to_telegram(video):
+                            seen.add(video["id"])
+                            save_seen(seen)
+                        time.sleep(3)
+                else:
+                    print("ویدیوی جدیدی نیست.", flush=True)
 
-                # دریافت پیام فورواردشده تلگرام؛ متن/کپشن و file_id عکس نگه داشته می‌شود.
-                if db_get_state(f"forward_telegram_wait_{sender_id}", "") == "1":
-                    try:
-                        forwarded_item = build_forwarded_telegram_item(message, sender_id)
-                        db_set_state(f"forward_telegram_wait_{sender_id}", "")
-                        db_set_state(f"forward_telegram_payload_{sender_id}", json.dumps(forwarded_item, ensure_ascii=False))
-                        tg("sendMessage", chat_id=chat_id,
-                           text="✅ پیام و رسانه دریافت شد. با کدام هوش مصنوعی متن پست را بسازم؟",
-                           reply_markup=forwarded_ai_choice_keyboard())
-                    except Exception as ex:
-                        tg("sendMessage", chat_id=chat_id,
-                           text=f"⚠️ {str(ex)}\nدوباره یک پیام تلگرامی دارای عکس، ویدیو یا GIF و متن/کپشن را فوروارد کن.",
-                           reply_markup={"inline_keyboard": [[{"text": "🏠 صفحه اصلی", "callback_data": "home"}]]})
-                    continue
-
-                # دریافت لینک منتخب؛ پس از دریافت، انتخاب موتور هوش مصنوعی نمایش داده می‌شود.
-                if db_get_state(f"direct_link_wait_{sender_id}", "") == "1" and text_value:
-                    try:
-                        parse_supported_post_url(text_value)
-                        db_set_state(f"direct_link_wait_{sender_id}", "")
-                        db_set_state(f"direct_link_value_{sender_id}", text_value)
-                        tg("sendMessage", chat_id=chat_id,
-                           text="🤖 لینک دریافت شد. با کدام هوش مصنوعی پردازش شود؟\nترتیب پیشنهادی: Gemini (اصلی)، سپس SambaNova و Cloudflare.",
-                           reply_markup=direct_ai_choice_keyboard())
-                    except Exception as ex:
-                        tg("sendMessage", chat_id=chat_id, text=f"⚠️ {str(ex)}\nلینک درست را دوباره بفرست یا از صفحه اصلی برگرد.",
-                           reply_markup={"inline_keyboard": [[{"text": "🏠 صفحه اصلی", "callback_data": "home"}]]})
-                    continue
-
-                # اگر ادمین وارد حالت اصلاح شده باشد، متن جدید فوراً منتشر می‌شود.
-                edit_row = db_get_state(f"edit_pending_{sender_id}", "")
-                if edit_row and text_value and not text_value.startswith("/"):
-                    db_set_state(f"edit_pending_{sender_id}", "")
-                    try:
-                        if publish_pending_news(int(edit_row), {"from": message.get("from", {})}, corrected_body=text_value):
-                            tg("sendMessage", chat_id=chat_id, text="✅ متن اصلاح‌شده با رسانه اصلی در کانال منتشر شد.", reply_markup=home_keyboard())
-                        else:
-                            tg("sendMessage", chat_id=chat_id, text="❌ اصلاح یا انتشار انجام نشد؛ ممکن است خبر قبلاً بررسی شده باشد.", reply_markup=home_keyboard())
-                    except Exception as ex:
-                        print(f"[EDIT/PUBLISH ERROR] {ex}", flush=True)
-                        tg("sendMessage", chat_id=chat_id, text="❌ هنگام اصلاح/انتشار خطایی رخ داد.", reply_markup=home_keyboard())
-                    continue
-
-                if text_value.startswith("/"):
-                    command = text_value.split()[0].split("@")[0].lower()
-                    if command in command_sources:
-                        source = command_sources[command]
-                        tg("sendMessage", chat_id=chat_id, text=f"🔎 بررسی {source['name']} شروع شد...")
-                        try:
-                            count = process_source(source, review_chat_id=chat_id)
-                            tg("sendMessage", chat_id=chat_id, text="📝 پست برای بازبینی آماده شد." if count else "ℹ️ پست واجد شرایطی پیدا نشد.", reply_markup=home_keyboard())
-                        except Exception as ex:
-                            print(f"[COMMAND ERROR] {command}: {ex}", flush=True)
-                            tg("sendMessage", chat_id=chat_id, text="❌ خطا هنگام بررسی منبع.", reply_markup=home_keyboard())
-                        continue
-
-                if re.search(r"https?://", text_value, re.I):
-                    tg("sendMessage", chat_id=chat_id,
-                       text="برای تبدیل لینک به پست، از دکمه «🔗 پست با لینک منتخب» در صفحه اصلی استفاده کن.",
-                       reply_markup=home_keyboard())
-            time.sleep(1)
-        except Exception as ex:
-            print(f"[UPDATE POLL] {ex}", flush=True)
-            time.sleep(5)
-
-
-
-class PingHandler(BaseHTTPRequestHandler):
-    def _ok(self):
-        self.send_response(200)
-        self.send_header("Content-Type", "text/plain; charset=utf-8")
-        self.end_headers()
-
-    def do_GET(self):
-        self._ok()
-        self.wfile.write(b"OK")
-
-    def do_HEAD(self):
-        self._ok()
-
-    def log_message(self, *args):
-        pass
-
-
-def start_web_server():
-    port = int(os.environ.get("PORT", "10000"))
-    server = HTTPServer(("0.0.0.0", port), PingHandler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    print(f"سرور کوچک روی پورت {port} روشن شد.", flush=True)
-
-
+        except Exception as e:
+            bot_thread_alive = False
+            print(f"\n[{datetime.now()}] ❌❌ حلقه ربات کرش کرد:", flush=True)
+            print(traceback.format_exc(), flush=True)
+            print("⏳ ۱۰ ثانیه صبر می‌کنم و دوباره راه‌اندازی می‌کنم...", flush=True)
+            time.sleep(10)
 
 
 def main():
-    if not TOKEN:
-        raise RuntimeError("BOT_TOKEN در Environment Variables تنظیم نشده است.")
-    if not any([GEMINI_KEY, SAMBANOVA_API_KEY, (CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID)]):
-        raise RuntimeError("حداقل یک ارائه‌دهنده هوش مصنوعی باید تنظیم شود: Gemini، SambaNova یا هر دو متغیر Cloudflare.")
-
-    db_init()
-    start_web_server()
-    print("ربات خبری ناکاما ایران روشن شد؛ فقط قابلیت‌های خبری و هوش مصنوعی فعال‌اند.", flush=True)
-    print("پنل شیشه‌ای با انتخاب Gemini/SambaNova/Cloudflare Workers AI؛ فقط یک خبرِ امروز در هر درخواست و انتشار با تأیید ادمین.", flush=True)
-
-    threading.Thread(target=handle_telegram_updates, daemon=True).start()
-
-    while True:
-        # هیچ انتشار خودکاری وجود ندارد؛ انتشار فقط با تأیید یا اصلاح ادمین انجام می‌شود.
-        time.sleep(60)
+    print("شروع main()...", flush=True)
+    t = threading.Thread(target=bot_loop, daemon=True)
+    t.start()
+    print("ترد ربات شروع شد. حالا Flask را اجرا می‌کنم...", flush=True)
+    run_flask()
 
 
 if __name__ == "__main__":
